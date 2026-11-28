@@ -17,7 +17,10 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 
 ### Added
 
-- Window menu on macOS, enabling system window tiling, full screen, tab merging and the window list
+- Enabling the macOS window menu, which provides system window tiling, full screen, tab
+  merging, and the window list. Fn+Ctrl+Arrow and Fn+Ctrl+F/C control the tiling items.
+  Keyboards without dedicated PageUp/PageDown/Home/End keys no longer send
+  Ctrl+PageUp/PageDown/Home/End to the terminal
 
 ### Fixed
 
