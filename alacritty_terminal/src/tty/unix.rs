@@ -1,21 +1,6 @@
 //! TTY related functionality.
 
-use std::ffi::{CStr, CString};
-use std::fs::File;
-use std::io::{Error, ErrorKind, Read, Result};
-use std::mem::MaybeUninit;
-use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-#[cfg(target_os = "macos")]
-use std::path::Path;
-use std::process::{Child, Command};
-use std::sync::Arc;
-use std::{env, ptr};
-
-use libc::{F_GETFL, F_SETFL, O_NONBLOCK, TIOCSCTTY, c_int, fcntl};
+use libc::{c_int, fcntl, pid_t, F_GETFL, F_SETFL, O_NONBLOCK, TIOCSCTTY};
 use log::error;
 use polling::{Event, PollMode, Poller};
 use rustix_openpty::openpty;
@@ -23,7 +8,24 @@ use rustix_openpty::rustix::termios::Winsize;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix_openpty::rustix::termios::{self, InputModes, OptionalActions};
 use signal_hook::low_level::{pipe as signal_pipe, unregister as unregister_signal};
-use signal_hook::{SigId, consts as sigconsts};
+use signal_hook::{consts as sigconsts, SigId};
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::fs::File;
+use std::io::{Error, ErrorKind, Read, Result};
+use std::mem::MaybeUninit;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::io::RawFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::{env, ptr};
 
 use crate::event::{OnResize, WindowSize};
 use crate::tty::{ChildEvent, EventedPty, EventedReadWrite, Options};
@@ -52,7 +54,11 @@ fn set_controlling_terminal(fd: c_int) -> Result<()> {
         libc::ioctl(fd, TIOCSCTTY as _, 0)
     };
 
-    if res == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+    if res == 0 {
+        Ok(())
+    } else {
+        Err(Error::last_os_error())
+    }
 }
 
 #[derive(Debug)]
@@ -438,7 +444,11 @@ impl ToWinsize for WindowSize {
 
 unsafe fn set_nonblocking(fd: c_int) -> Result<()> {
     let res = unsafe { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) };
-    if res == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+    if res == 0 {
+        Ok(())
+    } else {
+        Err(Error::last_os_error())
+    }
 }
 
 #[test]
@@ -446,3 +456,59 @@ fn test_get_pw_entry() {
     let mut buf: [i8; 1024] = [0; 1024];
     let _pw = get_pw_entry(&mut buf).unwrap();
 }
+
+/// Get working directory of controlling process.
+#[cfg(not(any(windows, target_os = "openbsd")))]
+pub fn foreground_process_path(
+    master_fd: RawFd,
+    shell_pid: u32,
+) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+    let mut pid = unsafe { libc::tcgetpgrp(master_fd) };
+    if pid < 0 {
+        pid = shell_pid as pid_t;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    let link_path = format!("/proc/{pid}/cwd");
+    #[cfg(target_os = "freebsd")]
+    let link_path = format!("/compat/linux/proc/{}/cwd", pid);
+
+    #[cfg(not(target_os = "macos"))]
+    let cwd = fs::read_link(link_path)?;
+
+    #[cfg(target_os = "macos")]
+    let cwd = macos::cwd(pid)?;
+
+    Ok(cwd)
+}
+
+#[cfg(target_os = "openbsd")]
+pub fn foreground_process_path(
+    master_fd: RawFd,
+    shell_pid: u32,
+) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+    let mut pid = unsafe { libc::tcgetpgrp(master_fd) };
+    if pid < 0 {
+        pid = shell_pid as pid_t;
+    }
+    let name = [libc::CTL_KERN, libc::KERN_PROC_CWD, pid];
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    let result = unsafe {
+        libc::sysctl(
+            name.as_ptr(),
+            name.len().try_into().unwrap(),
+            buf.as_mut_ptr() as *mut _,
+            &mut buf.len() as *mut _,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        Err(Error::last_os_error().into())
+    } else {
+        let foreground_path = unsafe { CStr::from_ptr(buf.as_ptr().cast()) }.to_str()?;
+        Ok(PathBuf::from(foreground_path))
+    }
+}
+#[cfg(target_os = "macos")]
+mod macos;
