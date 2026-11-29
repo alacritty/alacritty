@@ -10,7 +10,6 @@ use rustix_openpty::rustix::termios::{self, InputModes, OptionalActions};
 use signal_hook::low_level::{pipe as signal_pipe, unregister as unregister_signal};
 use signal_hook::{consts as sigconsts, SigId};
 use std::ffi::{CStr, CString};
-use std::fs;
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result};
 use std::mem::MaybeUninit;
@@ -474,7 +473,7 @@ pub fn foreground_process_path(
     let link_path = format!("/compat/linux/proc/{}/cwd", pid);
 
     #[cfg(not(target_os = "macos"))]
-    let cwd = fs::read_link(link_path)?;
+    let cwd = std::fs::read_link(link_path)?;
 
     #[cfg(target_os = "macos")]
     let cwd = macos::cwd(pid)?;

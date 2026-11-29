@@ -1,8 +1,7 @@
 use objc2::runtime::AnyObject;
-use objc2_foundation::{NSDictionary, NSString, NSUserDefaults, ns_string};
+use objc2_foundation::{ns_string, NSDictionary, NSString, NSUserDefaults};
 
 pub mod locale;
-pub mod proc;
 
 pub fn disable_autofill() {
     unsafe {
