@@ -1,5 +1,22 @@
 //! TTY related functionality.
 
+use std::error::Error;
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io::{self, Error as IoError, ErrorKind, Read};
+use std::mem::MaybeUninit;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::{env, ptr};
+
 use libc::{c_int, fcntl, pid_t, F_GETFL, F_SETFL, O_NONBLOCK, TIOCSCTTY};
 use log::error;
 use polling::{Event, PollMode, Poller};
@@ -9,22 +26,6 @@ use rustix_openpty::rustix::termios::Winsize;
 use rustix_openpty::rustix::termios::{self, InputModes, OptionalActions};
 use signal_hook::low_level::{pipe as signal_pipe, unregister as unregister_signal};
 use signal_hook::{consts as sigconsts, SigId};
-use std::ffi::{CStr, CString};
-use std::fs::File;
-use std::io::{Error, ErrorKind, Read, Result};
-use std::mem::MaybeUninit;
-use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::AsRawFd;
-use std::os::unix::io::RawFd;
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-#[cfg(target_os = "macos")]
-use std::path::Path;
-use std::path::PathBuf;
-use std::process::{Child, Command};
-use std::sync::Arc;
-use std::{env, ptr};
 
 use crate::event::{OnResize, WindowSize};
 use crate::tty::{ChildEvent, EventedPty, EventedReadWrite, Options};
@@ -43,7 +44,7 @@ macro_rules! die {
 }
 
 /// Really only needed on BSD, but should be fine elsewhere.
-fn set_controlling_terminal(fd: c_int) -> Result<()> {
+fn set_controlling_terminal(fd: c_int) -> io::Result<()> {
     let res = unsafe {
         // TIOSCTTY changes based on platform and the `ioctl` call is different
         // based on architecture (32/64). So a generic cast is used to make sure
@@ -56,7 +57,7 @@ fn set_controlling_terminal(fd: c_int) -> Result<()> {
     if res == 0 {
         Ok(())
     } else {
-        Err(Error::last_os_error())
+        Err(IoError::last_os_error())
     }
 }
 
@@ -72,7 +73,7 @@ struct Passwd<'a> {
 /// # Unsafety
 ///
 /// If `buf` is changed while `Passwd` is alive, bad thing will almost certainly happen.
-fn get_pw_entry(buf: &mut [i8; 1024]) -> Result<Passwd<'_>> {
+fn get_pw_entry(buf: &mut [i8; 1024]) -> io::Result<Passwd<'_>> {
     // Create zeroed passwd struct.
     let mut entry: MaybeUninit<libc::passwd> = MaybeUninit::uninit();
 
@@ -86,11 +87,11 @@ fn get_pw_entry(buf: &mut [i8; 1024]) -> Result<Passwd<'_>> {
     let entry = unsafe { entry.assume_init() };
 
     if status < 0 {
-        return Err(Error::other("getpwuid_r failed"));
+        return Err(IoError::other("getpwuid_r failed"));
     }
 
     if res.is_null() {
-        return Err(Error::other("pw not found"));
+        return Err(IoError::other("pw not found"));
     }
 
     // Sanity check.
@@ -131,7 +132,7 @@ struct ShellUser {
 impl ShellUser {
     /// look for shell, username, longname, and home dir in the respective environment variables
     /// before falling back on looking into `passwd`.
-    fn from_env() -> Result<Self> {
+    fn from_env() -> io::Result<Self> {
         let mut buf = [0; 1024];
         let pw = get_pw_entry(&mut buf);
 
@@ -197,14 +198,14 @@ fn default_shell_command(shell: &str, user: &str, home: &str) -> Command {
 }
 
 /// Create a new TTY and return a handle to interact with it.
-pub fn new(config: &Options, window_size: WindowSize, window_id: u64) -> Result<Pty> {
+pub fn new(config: &Options, window_size: WindowSize, window_id: u64) -> io::Result<Pty> {
     let pty = openpty(None, Some(&window_size.to_winsize()))?;
     let (master, slave) = (pty.controller, pty.user);
     from_fd(config, window_id, master, slave)
 }
 
 /// Create a new TTY from a PTY's file descriptors.
-pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd) -> Result<Pty> {
+pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd) -> io::Result<Pty> {
     let master_fd = master.as_raw_fd();
     let slave_fd = slave.as_raw_fd();
 
@@ -255,7 +256,7 @@ pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd
             // Create a new process group.
             let err = libc::setsid();
             if err == -1 {
-                return Err(Error::last_os_error());
+                return Err(IoError::last_os_error());
             }
 
             // Set working directory, ignoring invalid paths.
@@ -300,7 +301,7 @@ pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd
 
             Ok(Pty { child, file: File::from(master), signals, sig_id })
         },
-        Err(err) => Err(Error::new(
+        Err(err) => Err(IoError::new(
             err.kind(),
             format!(
                 "Failed to spawn command '{}': {}",
@@ -335,7 +336,7 @@ impl EventedReadWrite for Pty {
         poll: &Arc<Poller>,
         mut interest: Event,
         poll_opts: PollMode,
-    ) -> Result<()> {
+    ) -> io::Result<()> {
         interest.key = PTY_READ_WRITE_TOKEN;
         unsafe {
             poll.add_with_mode(&self.file, interest, poll_opts)?;
@@ -356,7 +357,7 @@ impl EventedReadWrite for Pty {
         poll: &Arc<Poller>,
         mut interest: Event,
         poll_opts: PollMode,
-    ) -> Result<()> {
+    ) -> io::Result<()> {
         interest.key = PTY_READ_WRITE_TOKEN;
         poll.modify_with_mode(&self.file, interest, poll_opts)?;
 
@@ -368,7 +369,7 @@ impl EventedReadWrite for Pty {
     }
 
     #[inline]
-    fn deregister(&mut self, poll: &Arc<Poller>) -> Result<()> {
+    fn deregister(&mut self, poll: &Arc<Poller>) -> io::Result<()> {
         poll.delete(&self.file)?;
         poll.delete(&self.signals)
     }
@@ -419,7 +420,7 @@ impl OnResize for Pty {
         let res = unsafe { libc::ioctl(self.file.as_raw_fd(), libc::TIOCSWINSZ, &win as *const _) };
 
         if res < 0 {
-            die!("ioctl TIOCSWINSZ failed: {}", Error::last_os_error());
+            die!("ioctl TIOCSWINSZ failed: {}", IoError::last_os_error());
         }
     }
 }
@@ -441,12 +442,12 @@ impl ToWinsize for WindowSize {
     }
 }
 
-unsafe fn set_nonblocking(fd: c_int) -> Result<()> {
+unsafe fn set_nonblocking(fd: c_int) -> io::Result<()> {
     let res = unsafe { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) };
     if res == 0 {
         Ok(())
     } else {
-        Err(Error::last_os_error())
+        Err(IoError::last_os_error())
     }
 }
 
@@ -457,12 +458,15 @@ fn test_get_pw_entry() {
 }
 
 /// Get working directory of controlling process.
+/// 
+/// pty_master_fd : Master file descriptor of the pesudo terminal
+/// shell_pid : Process id of the current shell
 #[cfg(not(any(windows, target_os = "openbsd")))]
 pub fn foreground_process_path(
-    master_fd: RawFd,
+    pty_master_fd: RawFd,
     shell_pid: u32,
-) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
-    let mut pid = unsafe { libc::tcgetpgrp(master_fd) };
+) -> Result<PathBuf, Box<dyn Error>> {
+    let mut pid = unsafe { libc::tcgetpgrp(pty_master_fd) };
     if pid < 0 {
         pid = shell_pid as pid_t;
     }
@@ -481,12 +485,16 @@ pub fn foreground_process_path(
     Ok(cwd)
 }
 
+/// Get working directory of controlling process.
+/// 
+/// pty_master_fd : Master file descriptor of the psudo terminal
+/// shell_pid : Process id of the current shell
 #[cfg(target_os = "openbsd")]
 pub fn foreground_process_path(
-    master_fd: RawFd,
+    pty_master_fd: RawFd,
     shell_pid: u32,
-) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
-    let mut pid = unsafe { libc::tcgetpgrp(master_fd) };
+) -> Result<PathBuf, Box<dyn Error>> {
+    let mut pid = unsafe { libc::tcgetpgrp(pty_master_fd) };
     if pid < 0 {
         pid = shell_pid as pid_t;
     }
@@ -503,7 +511,7 @@ pub fn foreground_process_path(
         )
     };
     if result != 0 {
-        Err(Error::last_os_error().into())
+        Err(IoError::last_os_error().into())
     } else {
         let foreground_path = unsafe { CStr::from_ptr(buf.as_ptr().cast()) }.to_str()?;
         Ok(PathBuf::from(foreground_path))

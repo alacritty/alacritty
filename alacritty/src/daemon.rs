@@ -108,5 +108,3 @@ where
             .map(|_| ())
     }
 }
-
-// moved this to the alacrity_terminal/scr/tty/unix.rs so ppl forking this core can use this function
