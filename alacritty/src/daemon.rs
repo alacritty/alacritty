@@ -20,7 +20,6 @@ use alacritty_terminal::tty::foreground_process_path;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
 
-
 /// Start a new process in the background.
 #[cfg(windows)]
 pub fn spawn_daemon<I, S>(program: &str, args: I) -> io::Result<()>

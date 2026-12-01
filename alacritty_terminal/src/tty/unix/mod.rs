@@ -17,7 +17,7 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::{env, ptr};
 
-use libc::{c_int, fcntl, pid_t, F_GETFL, F_SETFL, O_NONBLOCK, TIOCSCTTY};
+use libc::{F_GETFL, F_SETFL, O_NONBLOCK, TIOCSCTTY, c_int, fcntl, pid_t};
 use log::error;
 use polling::{Event, PollMode, Poller};
 use rustix_openpty::openpty;
@@ -25,7 +25,7 @@ use rustix_openpty::rustix::termios::Winsize;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix_openpty::rustix::termios::{self, InputModes, OptionalActions};
 use signal_hook::low_level::{pipe as signal_pipe, unregister as unregister_signal};
-use signal_hook::{consts as sigconsts, SigId};
+use signal_hook::{SigId, consts as sigconsts};
 
 use crate::event::{OnResize, WindowSize};
 use crate::tty::{ChildEvent, EventedPty, EventedReadWrite, Options};
@@ -57,11 +57,7 @@ fn set_controlling_terminal(fd: c_int) -> Result<(), IoError> {
         libc::ioctl(fd, TIOCSCTTY as _, 0)
     };
 
-    if res == 0 {
-        Ok(())
-    } else {
-        Err(IoError::last_os_error())
-    }
+    if res == 0 { Ok(()) } else { Err(IoError::last_os_error()) }
 }
 
 #[derive(Debug)]
@@ -208,7 +204,12 @@ pub fn new(config: &Options, window_size: WindowSize, window_id: u64) -> Result<
 }
 
 /// Create a new TTY from a PTY's file descriptors.
-pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd) -> Result<Pty, IoError> {
+pub fn from_fd(
+    config: &Options,
+    window_id: u64,
+    master: OwnedFd,
+    slave: OwnedFd,
+) -> Result<Pty, IoError> {
     let master_fd = master.as_raw_fd();
     let slave_fd = slave.as_raw_fd();
 
@@ -447,11 +448,7 @@ impl ToWinsize for WindowSize {
 
 unsafe fn set_nonblocking(fd: c_int) -> Result<(), IoError> {
     let res = unsafe { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) };
-    if res == 0 {
-        Ok(())
-    } else {
-        Err(IoError::last_os_error())
-    }
+    if res == 0 { Ok(()) } else { Err(IoError::last_os_error()) }
 }
 
 #[test]
@@ -461,7 +458,7 @@ fn test_get_pw_entry() {
 }
 
 /// Get the working directory of the process controlling the terminal.
-/// 
+///
 /// Checks which process is currently in control of the terminal associated with `pty_master_fd`,
 /// falling back to `shell_pid`, then returns the working directory for that process.
 #[cfg(not(any(windows, target_os = "openbsd")))]
@@ -489,7 +486,7 @@ pub fn foreground_process_path(
 }
 
 /// Get the working directory of the process controlling the terminal.
-/// 
+///
 /// Checks which process is currently in control of the terminal associated with `pty_master_fd`,
 /// falling back to `shell_pid`, then returns the working directory for that process.
 #[cfg(target_os = "openbsd")]
