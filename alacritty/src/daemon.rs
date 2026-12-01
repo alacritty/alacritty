@@ -8,7 +8,6 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 
-
 #[rustfmt::skip]
 #[cfg(not(windows))]
 use {
