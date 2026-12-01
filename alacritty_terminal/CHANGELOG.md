@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Added
 
 - Web Assembly build support (without the PTY modules)
+- `tty::foreground_process_path` to query the working directory of a PTY's controlling process
 
 ### Fixed
 
