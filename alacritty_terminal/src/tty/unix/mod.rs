@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{self, Error as IoError, ErrorKind, Read};
+use std::io::{Error as IoError, ErrorKind, Read};
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
@@ -30,6 +30,9 @@ use signal_hook::{consts as sigconsts, SigId};
 use crate::event::{OnResize, WindowSize};
 use crate::tty::{ChildEvent, EventedPty, EventedReadWrite, Options};
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 // Interest in PTY read/writes.
 pub(crate) const PTY_READ_WRITE_TOKEN: usize = 0;
 
@@ -44,7 +47,7 @@ macro_rules! die {
 }
 
 /// Really only needed on BSD, but should be fine elsewhere.
-fn set_controlling_terminal(fd: c_int) -> io::Result<()> {
+fn set_controlling_terminal(fd: c_int) -> Result<(), IoError> {
     let res = unsafe {
         // TIOSCTTY changes based on platform and the `ioctl` call is different
         // based on architecture (32/64). So a generic cast is used to make sure
@@ -73,7 +76,7 @@ struct Passwd<'a> {
 /// # Unsafety
 ///
 /// If `buf` is changed while `Passwd` is alive, bad thing will almost certainly happen.
-fn get_pw_entry(buf: &mut [i8; 1024]) -> io::Result<Passwd<'_>> {
+fn get_pw_entry(buf: &mut [i8; 1024]) -> Result<Passwd<'_>, IoError> {
     // Create zeroed passwd struct.
     let mut entry: MaybeUninit<libc::passwd> = MaybeUninit::uninit();
 
@@ -132,7 +135,7 @@ struct ShellUser {
 impl ShellUser {
     /// look for shell, username, longname, and home dir in the respective environment variables
     /// before falling back on looking into `passwd`.
-    fn from_env() -> io::Result<Self> {
+    fn from_env() -> Result<Self, IoError> {
         let mut buf = [0; 1024];
         let pw = get_pw_entry(&mut buf);
 
@@ -198,14 +201,14 @@ fn default_shell_command(shell: &str, user: &str, home: &str) -> Command {
 }
 
 /// Create a new TTY and return a handle to interact with it.
-pub fn new(config: &Options, window_size: WindowSize, window_id: u64) -> io::Result<Pty> {
+pub fn new(config: &Options, window_size: WindowSize, window_id: u64) -> Result<Pty, IoError> {
     let pty = openpty(None, Some(&window_size.to_winsize()))?;
     let (master, slave) = (pty.controller, pty.user);
     from_fd(config, window_id, master, slave)
 }
 
 /// Create a new TTY from a PTY's file descriptors.
-pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd) -> io::Result<Pty> {
+pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd) -> Result<Pty, IoError> {
     let master_fd = master.as_raw_fd();
     let slave_fd = slave.as_raw_fd();
 
@@ -336,7 +339,7 @@ impl EventedReadWrite for Pty {
         poll: &Arc<Poller>,
         mut interest: Event,
         poll_opts: PollMode,
-    ) -> io::Result<()> {
+    ) -> Result<(), IoError> {
         interest.key = PTY_READ_WRITE_TOKEN;
         unsafe {
             poll.add_with_mode(&self.file, interest, poll_opts)?;
@@ -357,7 +360,7 @@ impl EventedReadWrite for Pty {
         poll: &Arc<Poller>,
         mut interest: Event,
         poll_opts: PollMode,
-    ) -> io::Result<()> {
+    ) -> Result<(), IoError> {
         interest.key = PTY_READ_WRITE_TOKEN;
         poll.modify_with_mode(&self.file, interest, poll_opts)?;
 
@@ -369,7 +372,7 @@ impl EventedReadWrite for Pty {
     }
 
     #[inline]
-    fn deregister(&mut self, poll: &Arc<Poller>) -> io::Result<()> {
+    fn deregister(&mut self, poll: &Arc<Poller>) -> Result<(), IoError> {
         poll.delete(&self.file)?;
         poll.delete(&self.signals)
     }
@@ -442,7 +445,7 @@ impl ToWinsize for WindowSize {
     }
 }
 
-unsafe fn set_nonblocking(fd: c_int) -> io::Result<()> {
+unsafe fn set_nonblocking(fd: c_int) -> Result<(), IoError> {
     let res = unsafe { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) };
     if res == 0 {
         Ok(())
@@ -457,10 +460,10 @@ fn test_get_pw_entry() {
     let _pw = get_pw_entry(&mut buf).unwrap();
 }
 
-/// Get working directory of controlling process.
+/// Get the working directory of the process controlling the terminal.
 /// 
-/// pty_master_fd : Master file descriptor of the pesudo terminal
-/// shell_pid : Process id of the current shell
+/// Checks which process is currently in control of the terminal associated with `pty_master_fd`,
+/// falling back to `shell_pid`, then returns the working directory for that process.
 #[cfg(not(any(windows, target_os = "openbsd")))]
 pub fn foreground_process_path(
     pty_master_fd: RawFd,
@@ -485,10 +488,10 @@ pub fn foreground_process_path(
     Ok(cwd)
 }
 
-/// Get working directory of controlling process.
+/// Get the working directory of the process controlling the terminal.
 /// 
-/// pty_master_fd : Master file descriptor of the psudo terminal
-/// shell_pid : Process id of the current shell
+/// Checks which process is currently in control of the terminal associated with `pty_master_fd`,
+/// falling back to `shell_pid`, then returns the working directory for that process.
 #[cfg(target_os = "openbsd")]
 pub fn foreground_process_path(
     pty_master_fd: RawFd,
@@ -517,5 +520,3 @@ pub fn foreground_process_path(
         Ok(PathBuf::from(foreground_path))
     }
 }
-#[cfg(target_os = "macos")]
-mod macos;

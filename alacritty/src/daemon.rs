@@ -1,17 +1,13 @@
-#[cfg(target_os = "openbsd")]
-use std::ffi::CStr;
 #[cfg(not(windows))]
 use std::ffi::CString;
 use std::ffi::OsStr;
-#[cfg(not(any(target_os = "macos", target_os = "openbsd", windows)))]
 use std::io;
 #[cfg(not(windows))]
 use std::os::unix::ffi::OsStringExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-#[cfg(target_os = "openbsd")]
-use std::ptr;
+
 
 #[rustfmt::skip]
 #[cfg(not(windows))]
@@ -25,8 +21,6 @@ use alacritty_terminal::tty::foreground_process_path;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
 
-#[cfg(target_os = "macos")]
-use crate::macos;
 
 /// Start a new process in the background.
 #[cfg(windows)]
