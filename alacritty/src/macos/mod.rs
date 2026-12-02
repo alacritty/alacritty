@@ -21,11 +21,13 @@ pub fn disable_autofill() {
 pub fn add_window_menu() {
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
-    let Some(main_menu) = app.mainMenu() else { return };
+    let main_menu = match app.mainMenu() {
+        Some(main_menu) => main_menu,
+        None => return,
+    };
 
     let window_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Window"));
     let window_item = NSMenuItem::new(mtm);
-    window_item.setTitle(ns_string!("Window"));
     window_item.setSubmenu(Some(&window_menu));
     main_menu.addItem(&window_item);
 
