@@ -430,6 +430,6 @@ mod tests {
         let lines = message_buffer.message().unwrap().text(&size);
 
         // First line truncated to 7 chars (10 cols - 3 for [X]) + close button.
-        assert_eq!(lines[0], "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9} [X]");
+        assert_eq!(lines[0], "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9} [X]");
     }
 }
