@@ -100,7 +100,14 @@ impl Message {
         // Append close button to first line.
         if button_len <= num_cols {
             if let Some(line) = lines.get_mut(0) {
-                line.truncate(num_cols - button_len);
+                // Truncate at a character boundary to avoid panicking on
+                // multi-byte UTF-8 characters (e.g. ￩, which is 2 bytes each).
+                let max_chars = num_cols.saturating_sub(button_len);
+                let char_count = line.chars().count();
+                if char_count > max_chars {
+                    let truncate_at = line.char_indices().nth(max_chars).map_or(line.len(), |(i, _)| i);
+                    line.truncate(truncate_at);
+                }
                 line.push_str(CLOSE_BUTTON_TEXT);
             }
         }
@@ -409,5 +416,20 @@ mod tests {
         }
 
         assert_eq!(num_messages, 2);
+    }
+
+    #[test]
+    fn truncate_first_line_utf8_boundary() {
+        // Regression test for #9070: multi-byte UTF-8 characters on the first
+        // line must not cause a panic when truncating for the close button.
+        let input = "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}";
+        let mut message_buffer = MessageBuffer::default();
+        message_buffer.push(Message::new(input.into(), MessageType::Error));
+        let size = SizeInfo::new(10., 10., 1., 1., 0., 0., false);
+
+        let lines = message_buffer.message().unwrap().text(&size);
+
+        // First line truncated to 7 chars (10 cols - 3 for [X]) + close button.
+        assert_eq!(lines[0], "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9} [X]");
     }
 }
