@@ -1384,6 +1384,12 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
             // paste end escape `\x1b[201~` and `\x03` since some shells incorrectly terminate
             // bracketed paste when they receive it.
             let filtered = text.replace(['\x1b', '\x03'], "");
+
+            // Replace `\r\n` with `\n` to ensure the pasted text is not corrupted by Windows-style
+            // line endings.
+            #[cfg(windows)]
+            let filtered = filtered.replace("\r\n", "\n");
+
             self.write_to_pty(filtered.into_bytes());
 
             self.write_to_pty(&b"\x1b[201~"[..]);
