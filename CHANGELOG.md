@@ -17,8 +17,7 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 
 ### Added
 
-- Window menu enabled on macOS
-- `Fn`+`Ctrl` bindings to tile windows on macOS
+- macOS window menu and associated key bindings
 
 ### Fixed
 
