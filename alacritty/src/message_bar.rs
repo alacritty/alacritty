@@ -48,26 +48,31 @@ impl Message {
         let mut line = String::new();
         let mut line_len = 0;
         for c in self.text.trim().chars() {
+            let width = c.width().unwrap_or(0);
+            let max_len = if lines.is_empty() && num_cols >= button_len {
+                num_cols.saturating_sub(button_len + CLOSE_BUTTON_PADDING)
+            } else {
+                num_cols
+            };
+
             if c == '\n'
-                || line_len == num_cols
-                // Keep space in first line for button.
-                || (lines.is_empty()
-                    && num_cols >= button_len
-                    && line_len == num_cols.saturating_sub(button_len + CLOSE_BUTTON_PADDING))
+                || (width > 0
+                    && (line_len >= max_len || (line_len > 0 && line_len + width > max_len)))
             {
                 let is_whitespace = c.is_whitespace();
 
                 // Attempt to wrap on word boundaries.
                 let mut new_line = String::new();
                 if let Some(index) = line.rfind(char::is_whitespace).filter(|_| !is_whitespace) {
-                    let split = line.split_off(index + 1);
+                    let ws_len = line[index..].chars().next().map_or(1, char::len_utf8);
+                    let split = line.split_off(index + ws_len);
                     line.pop();
                     new_line = split;
                 }
 
                 lines.push(Self::pad_text(line, num_cols));
                 line = new_line;
-                line_len = line.chars().count();
+                line_len = Self::display_width(&line);
 
                 // Do not append whitespace at EOL.
                 if is_whitespace {
@@ -78,7 +83,6 @@ impl Message {
             line.push(c);
 
             // Reserve extra column for fullwidth characters.
-            let width = c.width().unwrap_or(0);
             if width == 2 {
                 line.push(' ');
             }
@@ -100,7 +104,7 @@ impl Message {
         // Append close button to first line.
         if button_len <= num_cols {
             if let Some(line) = lines.get_mut(0) {
-                line.truncate(num_cols - button_len);
+                Self::truncate_to_width(line, num_cols - button_len);
                 line.push_str(CLOSE_BUTTON_TEXT);
             }
         }
@@ -126,10 +130,55 @@ impl Message {
         self.target = Some(target);
     }
 
+    /// Display width of a formatted message line (ignoring fullwidth placeholder spaces).
+    #[inline]
+    fn display_width(text: &str) -> usize {
+        let mut width = 0;
+        let mut skip_wide_placeholder = false;
+        for c in text.chars() {
+            if skip_wide_placeholder {
+                skip_wide_placeholder = false;
+                continue;
+            }
+            let w = c.width().unwrap_or(0);
+            if w == 2 {
+                skip_wide_placeholder = true;
+            }
+            width += w;
+        }
+        width
+    }
+
+    /// Truncate a formatted message line to at most `max_width` display columns on a char boundary.
+    fn truncate_to_width(text: &mut String, max_width: usize) {
+        let mut width = 0;
+        let mut skip_wide_placeholder = false;
+        let mut truncate_at = text.len();
+        for (idx, c) in text.char_indices() {
+            if skip_wide_placeholder {
+                skip_wide_placeholder = false;
+                continue;
+            }
+            let w = c.width().unwrap_or(0);
+            if w > 0 && width + w > max_width {
+                truncate_at = idx;
+                break;
+            }
+            if w == 2 {
+                skip_wide_placeholder = true;
+            }
+            width += w;
+        }
+        text.truncate(truncate_at);
+        for _ in width..max_width {
+            text.push(' ');
+        }
+    }
+
     /// Right-pad text to fit a specific number of columns.
     #[inline]
     fn pad_text(mut text: String, num_cols: usize) -> String {
-        let padding_len = num_cols.saturating_sub(text.chars().count());
+        let padding_len = num_cols.saturating_sub(Self::display_width(&text));
         text.extend(vec![' '; padding_len]);
         text
     }
@@ -409,5 +458,36 @@ mod tests {
         }
 
         assert_eq!(num_messages, 2);
+    }
+
+    #[test]
+    fn wrap_multibyte_utf8_without_panic() {
+        let input = format!("[ERROR] {}", "é".repeat(80));
+        let size = SizeInfo::new(80., 10., 1., 1., 0., 0., false);
+        let lines = Message::new(input, MessageType::Error).text(&size);
+
+        assert!(lines[0].ends_with("[X]"));
+        assert_eq!(Message::display_width(&lines[0]), 80);
+
+        let size_narrow = SizeInfo::new(10., 10., 1., 1., 0., 0., false);
+        let lines_narrow = Message::new("é".repeat(10), MessageType::Error).text(&size_narrow);
+        assert_eq!(lines_narrow, vec![String::from("éééééé [X]"), String::from("éééé      ")]);
+    }
+
+    #[test]
+    fn wrap_fullwidth_and_combining_and_unicode_whitespace() {
+        let size = SizeInfo::new(6., 10., 1., 1., 0., 0., false);
+        let lines_wide = Message::new(String::from("a漢字"), MessageType::Error).text(&size);
+        assert_eq!(lines_wide, vec![String::from("a  [X]"), String::from("漢 字   ")]);
+
+        let size_10 = SizeInfo::new(10., 10., 1., 1., 0., 0., false);
+        let lines_combining =
+            Message::new("e\u{0301}".repeat(8), MessageType::Error).text(&size_10);
+        assert_eq!(lines_combining[0], format!("{} [X]", "e\u{0301}".repeat(6)));
+        assert_eq!(lines_combining[1], format!("{}        ", "e\u{0301}".repeat(2)));
+
+        let lines_nbsp =
+            Message::new(String::from("foo\u{00a0}barbaz"), MessageType::Error).text(&size_10);
+        assert_eq!(lines_nbsp, vec![String::from("foo    [X]"), String::from("barbaz    ")]);
     }
 }
