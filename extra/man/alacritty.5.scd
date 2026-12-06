@@ -741,8 +741,19 @@ post_processing = _true_++
 persist         = _false_++
 mouse.enabled   = _true_++
 binding         = { key = _"O"_, mods = _"Control|Shift"_ }++
-regex =
-_"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)[^\\u0000-\\u001F\\u007F-\\u009F<>\\"\\\\s{-}\\\\^⟨⟩`\\\\\\\\]+"_
+regex           =
+_"(ipfs:|ipns:|magnet:|mailto:|gemini://|_gopher://|https://|http://|news:|file:|_git://|ssh:|ftp://)[^\\u0000-\\u001F\\u007F-\\u009F<>\\"\\\\s{-}\\\\^⟨⟩`\\\\\\\\]+"_
+
+	The following binding copies git hashes to the clipboard when pressing
+	_"Control"_ + _"Shift"_ + _"H"_, without making them clickable with the
+	mouse or vi mode cursor (like the default URL hint).
+
+	Example:
+		*[[hints.enabled]]*++
+action        = _"Copy"_++
+mouse.enabled = _false_++
+binding       = { key = _"H"_, mods = _"Control|Shift"_ }++
+regex         = _"[a-f0-9]{40}|[a-f0-9]{7,8}"_
 
 # KEYBOARD
 
