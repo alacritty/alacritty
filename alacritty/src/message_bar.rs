@@ -60,7 +60,9 @@ impl Message {
                 // Attempt to wrap on word boundaries.
                 let mut new_line = String::new();
                 if let Some(index) = line.rfind(char::is_whitespace).filter(|_| !is_whitespace) {
-                    let split = line.split_off(index + 1);
+                    let whitespace_len =
+                        line[index..].chars().next().map_or(1, |c| c.len_utf8());
+                    let split = line.split_off(index + whitespace_len);
                     line.pop();
                     new_line = split;
                 }
@@ -100,7 +102,9 @@ impl Message {
         // Append close button to first line.
         if button_len <= num_cols {
             if let Some(line) = lines.get_mut(0) {
-                line.truncate(num_cols - button_len);
+                let limit = num_cols - button_len;
+                let cut = line.char_indices().nth(limit).map_or(line.len(), |(index, _)| index);
+                line.truncate(cut);
                 line.push_str(CLOSE_BUTTON_TEXT);
             }
         }
@@ -205,6 +209,18 @@ mod tests {
         let lines = message_buffer.message().unwrap().text(&size);
 
         assert_eq!(lines, vec![String::from("a   [X]")]);
+    }
+
+    #[test]
+    fn close_button_with_multibyte_text() {
+        let input = "éééééééé";
+        let mut message_buffer = MessageBuffer::default();
+        message_buffer.push(Message::new(input.into(), MessageType::Error));
+        let size = SizeInfo::new(8., 10., 1., 1., 0., 0., false);
+
+        let lines = message_buffer.message().unwrap().text(&size);
+
+        assert_eq!(lines, vec![String::from("éééé [X]"), String::from("éééé    ")]);
     }
 
     #[test]
