@@ -200,7 +200,7 @@ impl Processor {
     /// The result is exit code generate from the loop.
     pub fn run(self, event_loop: EventLoop) -> Result<(), Box<dyn Error>> {
         let initial_window_error = self.initial_window_error.clone();
-        let result = event_loop.run_app(self);
+        let result = event_loop.run_app(Box::new(self));
         match initial_window_error.take() {
             Some(initial_window_error) => Err(initial_window_error),
             _ => result.map_err(Into::into),
