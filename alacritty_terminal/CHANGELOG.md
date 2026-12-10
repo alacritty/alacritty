@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Off-by-one in ViMotion::ParagraphUp
 - Unbounded per-cell memory usage for zero-width cells
 - Unsoundness in `Row::new` when `columns == 0`
+- Fix CSI 1 J behavior when cursor is on the 2nd line
 
 ## 0.26.0
 
