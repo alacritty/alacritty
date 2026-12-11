@@ -281,6 +281,14 @@ pub fn from_fd(
             libc::signal(libc::SIGTERM, libc::SIG_DFL);
             libc::signal(libc::SIGALRM, libc::SIG_DFL);
 
+            // Clear the signal mask, since starting with Rust 1.66 `Command` no longer does and
+            // the child would otherwise keep all signals blocked by the thread that spawned it.
+            let mut set = MaybeUninit::<libc::sigset_t>::uninit();
+            libc::sigemptyset(set.as_mut_ptr());
+            if libc::sigprocmask(libc::SIG_SETMASK, set.as_ptr(), ptr::null_mut()) == -1 {
+                return Err(IoError::last_os_error());
+            }
+
             Ok(())
         });
     }
@@ -515,5 +523,42 @@ pub fn foreground_process_path(
     } else {
         let foreground_path = unsafe { CStr::from_ptr(buf.as_ptr().cast()) }.to_str()?;
         Ok(PathBuf::from(foreground_path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::os::unix::process::ExitStatusExt;
+    use std::thread;
+
+    use crate::tty::Shell;
+
+    #[test]
+    fn child_does_not_inherit_signal_mask() {
+        // Spawn the child from a thread which blocks SIGTERM.
+        let mut pty = thread::spawn(|| {
+            unsafe {
+                let mut set = MaybeUninit::<libc::sigset_t>::uninit();
+                libc::sigemptyset(set.as_mut_ptr());
+                libc::sigaddset(set.as_mut_ptr(), libc::SIGTERM);
+                let result = libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), ptr::null_mut());
+                assert_eq!(result, 0);
+            }
+
+            let args = vec![String::from("-c"), String::from("kill -TERM $$; exit 0")];
+            let shell = Shell::new(String::from("/bin/sh"), args);
+            let options = Options { shell: Some(shell), ..Default::default() };
+            let window_size =
+                WindowSize { num_lines: 24, num_cols: 80, cell_width: 1, cell_height: 1 };
+            new(&options, window_size, 0).unwrap()
+        })
+        .join()
+        .unwrap();
+
+        // The shell must be terminated by its own SIGTERM instead of exiting normally.
+        let status = pty.child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
     }
 }
