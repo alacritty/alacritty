@@ -318,9 +318,12 @@ pub fn from_fd(
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // Make sure the PTY is terminated properly.
-        unsafe {
-            libc::kill(self.child.id() as i32, libc::SIGHUP);
+        // Make sure the PTY is terminated properly. Only signal the child while it is still
+        // running, since the PID of a reaped child could have been reused by another process.
+        if let Ok(None) = self.child.try_wait() {
+            unsafe {
+                libc::kill(self.child.id() as i32, libc::SIGHUP);
+            }
         }
 
         // Clear signal-hook handler.
