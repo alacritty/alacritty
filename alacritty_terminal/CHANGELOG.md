@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Unbounded per-cell memory usage for zero-width cells
 - Unsoundness in `Row::new` when `columns == 0`
 - Fix CSI 1 J behavior when cursor is on the 2nd line
+- SIGHUP sent to an unrelated process when dropping a PTY after its child exited
 
 ## 0.26.0
 
