@@ -99,7 +99,23 @@ impl Message {
 
         // Append close button to first line.
         if button_len <= num_cols {
+
+            let mut edited_line = String::new();
+            
             if let Some(line) = lines.get_mut(0) {
+
+            
+                for c in line.chars(){
+
+                    let width = c.width().unwrap_or(0);
+                    edited_line.push(c);      
+                    if width == 2 {
+                        edited_line.push(' ');
+                    }
+                }
+                
+                line.clear();
+                line.push_str(&edited_line);                
                 line.truncate(num_cols - button_len);
                 line.push_str(CLOSE_BUTTON_TEXT);
             }
@@ -195,6 +211,19 @@ mod tests {
 
     use crate::display::SizeInfo;
 
+    #[test]
+    fn test_full_width_characters(){
+        let input = "界界界界界界";
+        let mut message_buffer = MessageBuffer::default();
+        message_buffer.push(Message::new(input.into(), MessageType::Error));
+        let size = SizeInfo::new(8., 10., 1., 1., 0., 0., false);
+
+       let lines = message_buffer.message().unwrap().text(&size);
+
+       assert_eq!(lines[0], String::from("界  [X]")); 
+    } 
+    
+    
     #[test]
     fn appends_close_button() {
         let input = "a";
