@@ -84,3 +84,48 @@ that.
 Alacritty supports running multiple terminal emulators from the same Alacritty
 instance. New windows can be created either by using the `CreateNewWindow`
 keybinding action, or by executing the `alacritty msg create-window` subcommand.
+
+## Panes
+
+Every window can hold multiple panes, each of them an independent terminal
+running its own shell. Only the active pane is displayed, filling the entire
+window, while the other panes keep running in the background.
+
+A new pane is created using <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>d</kbd>
+(<kbd>Command</kbd> <kbd>d</kbd> on macOS) and becomes the active pane. It runs
+the shell from the `terminal.shell` configuration option, even if the window was
+started with a different command using `-e`. On Linux, BSD and macOS it starts
+in the working directory of the active pane's foreground process.
+
+You can switch to the next pane using <kbd>Ctrl</kbd> <kbd>Shift</kbd>
+<kbd>}</kbd> or <kbd>Ctrl</kbd> <kbd>Tab</kbd> (<kbd>Command</kbd> <kbd>]</kbd>
+on macOS) and to the previous pane using <kbd>Ctrl</kbd> <kbd>Shift</kbd>
+<kbd>{</kbd> or <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Tab</kbd>
+(<kbd>Command</kbd> <kbd>[</kbd> on macOS). Panes are ordered by their creation
+and switching wraps around at both ends. The window title follows the active
+pane and leaving a pane cancels its active search.
+
+The active pane is closed using <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>w</kbd>
+(<kbd>Command</kbd> <kbd>Shift</kbd> <kbd>w</kbd> on macOS), which terminates
+its shell. A pane also closes once its shell exits. When the active pane closes,
+the pane before it becomes active, or the pane after it if it was the first one.
+The window closes together with its last pane, while the `Quit` keybinding
+action and closing the window always close all of its panes. With the `--hold`
+flag, a pane stays open after its shell has exited until it is closed manually.
+
+Only the active pane of a focused window is able to access the clipboard through
+the `OSC 52` escape sequence and the bell of a background pane doesn't trigger
+the visual bell.
+
+The corresponding keybinding actions are `CreateNewPane`, `FocusNextPane`,
+`FocusPreviousPane` and `ClosePane`. Their default bindings are active in every
+mode, including vi mode and search, so these key combinations aren't sent to the
+application running in the terminal. To pass one of them on to the application
+again, bind it to the `ReceiveChar` action:
+
+```toml
+[[keyboard.bindings]]
+key = "Tab"
+mods = "Control"
+action = "ReceiveChar"
+```

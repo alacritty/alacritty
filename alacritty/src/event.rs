@@ -4,7 +4,6 @@ use crate::ConfigMonitor;
 use glutin::config::GetGlConfig;
 use std::borrow::Cow;
 use std::cmp::min;
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::OsStr;
@@ -44,6 +43,7 @@ use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::{self, ClipboardType, Term, TermMode};
 use alacritty_terminal::vte::ansi::NamedColor;
 
+use crate::batch::{PaneEvent, Route};
 #[cfg(unix)]
 use crate::cli::{IpcConfig, ParsedOptions};
 use crate::cli::{Options as CliOptions, WindowOptions};
@@ -60,12 +60,13 @@ use crate::logging::{LOG_TARGET_CONFIG, LOG_TARGET_WINIT};
 #[cfg(target_os = "macos")]
 use crate::macos;
 use crate::message_bar::{Message, MessageBuffer};
+#[cfg(not(windows))]
+use crate::pane::foreground_working_directory;
+use crate::pane::{PaneId, PaneOp, clipboard_access_allowed, pane_is_focused};
 #[cfg(unix)]
 use crate::polling::ipc::{self, SocketReply};
 use crate::scheduler::{Scheduler, TimerId, Topic};
 use crate::window_context::WindowContext;
-#[cfg(not(windows))]
-use alacritty_terminal::tty::foreground_process_path;
 
 /// Duration after the last user input until an unlimited search is performed.
 pub const TYPING_SEARCH_DELAY: Duration = Duration::from_millis(500);
@@ -207,6 +208,27 @@ impl Processor {
         }
     }
 
+    /// Close a window with all of its panes.
+    fn remove_window(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
+        let window_context = match self.windows.remove(&window_id) {
+            Some(window_context) => window_context,
+            None => return,
+        };
+
+        // Unschedule pending events.
+        self.scheduler.unschedule_window(window_context.id());
+
+        // Shutdown if no more terminals are open.
+        if self.windows.is_empty() && !self.cli_options.daemon {
+            // Write ref tests of last window to disk.
+            if self.config.debug.ref_test {
+                window_context.write_ref_test_results();
+            }
+
+            event_loop.exit();
+        }
+    }
+
     /// Check if an event is irrelevant and can be skipped.
     fn skip_window_event(event: &WindowEvent) -> bool {
         matches!(
@@ -294,6 +316,14 @@ impl ApplicationHandler<Event> for Processor {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         if self.config.debug.print_events {
             info!(target: LOG_TARGET_WINIT, "{event:?}");
+        }
+
+        let pane_id = event.pane_id;
+
+        // Terminal events are only valid for the pane they originate from.
+        if pane_id.is_none() && matches!(event.payload, EventType::Terminal(_)) {
+            debug!("Ignoring terminal event without pane");
+            return;
         }
 
         // Handle events which don't mandate the WindowId.
@@ -416,37 +446,48 @@ impl ApplicationHandler<Event> for Processor {
                 }
             },
             (EventType::Terminal(TerminalEvent::Wakeup), Some(window_id)) => {
-                if let Some(window_context) = self.windows.get_mut(window_id) {
+                // Ignore wakeups from panes which aren't visible or have been closed already.
+                let window_context = self
+                    .windows
+                    .get_mut(window_id)
+                    .filter(|window| pane_id.is_some_and(|pane_id| window.is_active_pane(pane_id)));
+                if let Some(window_context) = window_context {
                     window_context.dirty = true;
                     if window_context.display.window.has_frame {
                         window_context.display.window.request_redraw();
                     }
                 }
             },
+            (EventType::Terminal(TerminalEvent::ChildExit(_)), Some(window_id)) => {
+                if let (Some(window_context), Some(pane_id)) =
+                    (self.windows.get_mut(window_id), pane_id)
+                {
+                    window_context.mark_pane_exited(pane_id);
+                }
+            },
             (EventType::Terminal(TerminalEvent::Exit), Some(window_id)) => {
-                // Remove the closed terminal.
-                let window_context = match self.windows.entry(*window_id) {
-                    // Don't exit when terminal exits if user asked to hold the window.
-                    Entry::Occupied(window_context)
-                        if !window_context.get().display.window.hold =>
-                    {
-                        window_context.remove()
-                    },
+                let (window_context, pane_id) = match (self.windows.get_mut(window_id), pane_id) {
+                    (Some(window_context), Some(pane_id)) => (window_context, pane_id),
                     _ => return,
                 };
 
-                // Unschedule pending events.
-                self.scheduler.unschedule_window(window_context.id());
+                // Remove the pane of the closed terminal, keeping the window open while it still
+                // has other panes.
+                let close_window = window_context.handle_pane_exit(
+                    #[cfg(target_os = "macos")]
+                    event_loop,
+                    &self.proxy,
+                    &mut self.clipboard,
+                    &mut self.scheduler,
+                    pane_id,
+                );
 
-                // Shutdown if no more terminals are open.
-                if self.windows.is_empty() && !self.cli_options.daemon {
-                    // Write ref tests of last window to disk.
-                    if self.config.debug.ref_test {
-                        window_context.write_ref_test_results();
-                    }
-
-                    event_loop.exit();
+                if close_window {
+                    self.remove_window(event_loop, *window_id);
                 }
+            },
+            (EventType::CloseWindow, Some(window_id)) => {
+                self.remove_window(event_loop, *window_id);
             },
             // NOTE: This event bypasses batching to minimize input latency.
             (EventType::Frame, Some(window_id)) => {
@@ -465,7 +506,11 @@ impl ApplicationHandler<Event> for Processor {
                         &self.proxy,
                         &mut self.clipboard,
                         &mut self.scheduler,
-                        WinitEvent::UserEvent(Event::new(payload, *window_id)),
+                        WinitEvent::UserEvent(Event {
+                            window_id: Some(*window_id),
+                            pane_id,
+                            payload,
+                        }),
                     );
                 }
             },
@@ -531,19 +576,47 @@ pub struct Event {
     /// Limit event to a specific window.
     window_id: Option<WindowId>,
 
+    /// Limit event to a specific pane of the window.
+    pane_id: Option<PaneId>,
+
     /// Event payload.
     payload: EventType,
 }
 
 impl Event {
     pub fn new<I: Into<Option<WindowId>>>(payload: EventType, window_id: I) -> Self {
-        Self { window_id: window_id.into(), payload }
+        Self { window_id: window_id.into(), pane_id: None, payload }
+    }
+
+    /// Create an event for a specific pane of a window.
+    pub fn for_pane(payload: EventType, window_id: WindowId, pane_id: PaneId) -> Self {
+        Self { window_id: Some(window_id), pane_id: Some(pane_id), payload }
     }
 }
 
 impl From<Event> for WinitEvent<Event> {
     fn from(event: Event) -> Self {
         WinitEvent::UserEvent(event)
+    }
+}
+
+impl PaneEvent for WinitEvent<Event> {
+    fn route(&self) -> Route {
+        match self {
+            WinitEvent::UserEvent(Event { pane_id: Some(pane_id), .. }) => Route::Pane(*pane_id),
+            // Terminal events must never be handled by a pane they don't originate from.
+            WinitEvent::UserEvent(Event { payload: EventType::Terminal(_), .. }) => Route::Discard,
+            // Timers are always scheduled for the pane they belong to.
+            WinitEvent::UserEvent(Event {
+                payload:
+                    EventType::Scroll(_)
+                    | EventType::SearchNext
+                    | EventType::BlinkCursor
+                    | EventType::BlinkCursorTimeout,
+                ..
+            }) => Route::Discard,
+            _ => Route::Active,
+        }
     }
 }
 
@@ -562,9 +635,20 @@ pub enum EventType {
     BlinkCursor,
     BlinkCursorTimeout,
     SearchNext,
+    CloseWindow,
     #[cfg(unix)]
     Shutdown,
     Frame,
+}
+
+impl EventType {
+    /// Check if this event must be ignored by panes which aren't visible.
+    ///
+    /// Timers are unscheduled when their pane is left, but events which were emitted already can
+    /// still arrive afterwards.
+    fn requires_active_pane(&self) -> bool {
+        matches!(self, Self::Scroll(_) | Self::SearchNext)
+    }
 }
 
 impl From<TerminalEvent> for EventType {
@@ -670,6 +754,11 @@ impl Default for InlineSearchState {
 }
 
 pub struct ActionContext<'a, N, T> {
+    pub pane_id: PaneId,
+    pub is_active_pane: bool,
+    pub window_focused: &'a mut bool,
+    pub pane_ops: &'a mut Vec<PaneOp>,
+    pub title: &'a mut Option<String>,
     pub notifier: &'a mut N,
     pub terminal: &'a mut Term<T>,
     pub clipboard: &'a mut Clipboard,
@@ -694,6 +783,8 @@ pub struct ActionContext<'a, N, T> {
     pub master_fd: RawFd,
     #[cfg(not(windows))]
     pub shell_pid: u32,
+    #[cfg(not(windows))]
+    pub child_exited: bool,
 }
 
 impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionContext<'a, N, T> {
@@ -711,6 +802,19 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     #[inline]
     fn size_info(&self) -> SizeInfo {
         self.display.size_info
+    }
+
+    #[inline]
+    fn pane_id(&self) -> PaneId {
+        self.pane_id
+    }
+
+    fn queue_pane_op(&mut self, op: PaneOp) {
+        self.pane_ops.push(op);
+    }
+
+    fn close_window(&mut self) {
+        close_window(&mut self.display.window, self.event_proxy);
     }
 
     fn scroll(&mut self, scroll: Scroll) {
@@ -894,7 +998,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     fn create_new_window(&mut self, #[cfg(target_os = "macos")] tabbing_id: Option<String>) {
         let mut options = WindowOptions::default();
         options.terminal_options.working_directory =
-            foreground_process_path(self.master_fd, self.shell_pid).ok();
+            foreground_working_directory(self.master_fd, self.shell_pid, self.child_exited);
 
         #[cfg(target_os = "macos")]
         {
@@ -917,7 +1021,10 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         S: AsRef<OsStr>,
     {
         #[cfg(not(windows))]
-        let result = spawn_daemon(program, args, self.master_fd, self.shell_pid);
+        let working_directory =
+            foreground_working_directory(self.master_fd, self.shell_pid, self.child_exited);
+        #[cfg(not(windows))]
+        let result = spawn_daemon(program, args, working_directory);
         #[cfg(windows)]
         let result = spawn_daemon(program, args);
 
@@ -1044,7 +1151,8 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         }
 
         // Force unlimited search if the previous one was interrupted.
-        let timer_id = TimerId::new(Topic::DelayedSearch, self.display.window.id());
+        let timer_id =
+            TimerId::for_pane(Topic::DelayedSearch, self.display.window.id(), self.pane_id);
         if self.scheduler.scheduled(timer_id) {
             self.goto_match(None);
         }
@@ -1209,7 +1317,8 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     #[inline]
     fn on_typing_start(&mut self) {
         // Disable cursor blinking.
-        let timer_id = TimerId::new(Topic::BlinkCursor, self.display.window.id());
+        let timer_id =
+            TimerId::for_pane(Topic::BlinkCursor, self.display.window.id(), self.pane_id);
         if self.scheduler.unschedule(timer_id).is_some() {
             self.schedule_blinking();
 
@@ -1509,6 +1618,15 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
 }
 
 impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
+    /// Check if the terminal may access the clipboard through escape sequences.
+    fn clipboard_access_allowed(&self) -> bool {
+        clipboard_access_allowed(
+            self.terminal.is_focused,
+            *self.window_focused,
+            self.is_active_pane,
+        )
+    }
+
     fn update_search(&mut self) {
         let regex = match self.search_state.regex() {
             Some(regex) => regex,
@@ -1538,7 +1656,8 @@ impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
     /// Reset terminal to the state before search was started.
     fn search_reset_state(&mut self) {
         // Unschedule pending timers.
-        let timer_id = TimerId::new(Topic::DelayedSearch, self.display.window.id());
+        let timer_id =
+            TimerId::for_pane(Topic::DelayedSearch, self.display.window.id(), self.pane_id);
         self.scheduler.unschedule(timer_id);
 
         // Clear focused match.
@@ -1592,16 +1711,18 @@ impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
                 self.search_state.display_offset_delta += old_offset - display_offset as i32;
 
                 // Since we found a result, we require no delayed re-search.
-                let timer_id = TimerId::new(Topic::DelayedSearch, self.display.window.id());
+                let window_id = self.display.window.id();
+                let timer_id = TimerId::for_pane(Topic::DelayedSearch, window_id, self.pane_id);
                 self.scheduler.unschedule(timer_id);
             },
             // Reset viewport only when we know there is no match, to prevent unnecessary jumping.
             None if limit.is_none() => self.search_reset_state(),
             None => {
                 // Schedule delayed search if we ran into our search limit.
-                let timer_id = TimerId::new(Topic::DelayedSearch, self.display.window.id());
+                let window_id = self.display.window.id();
+                let timer_id = TimerId::for_pane(Topic::DelayedSearch, window_id, self.pane_id);
                 if !self.scheduler.scheduled(timer_id) {
-                    let event = Event::new(EventType::SearchNext, self.display.window.id());
+                    let event = Event::for_pane(EventType::SearchNext, window_id, self.pane_id);
                     self.scheduler.schedule(event, TYPING_SEARCH_DELAY, false, timer_id);
                 }
 
@@ -1626,8 +1747,20 @@ impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
         self.search_state.focused_match = None;
     }
 
+    /// Stop the search without the user asking for it.
+    ///
+    /// Other than [`input::ActionContext::cancel_search`], this never selects the focused match,
+    /// so nothing is copied to the clipboard.
+    pub fn abort_search(&mut self) {
+        self.search_reset_state();
+
+        self.search_state.dfas = None;
+
+        self.exit_search();
+    }
+
     /// Update the cursor blinking state.
-    fn update_cursor_blinking(&mut self) {
+    pub fn update_cursor_blinking(&mut self) {
         // Get config cursor style.
         let mut cursor_style = self.config.cursor.style;
         let vi_mode = self.terminal.mode().contains(TermMode::VI);
@@ -1643,8 +1776,8 @@ impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
 
         // Update cursor blinking state.
         let window_id = self.display.window.id();
-        self.scheduler.unschedule(TimerId::new(Topic::BlinkCursor, window_id));
-        self.scheduler.unschedule(TimerId::new(Topic::BlinkTimeout, window_id));
+        self.scheduler.unschedule(TimerId::for_pane(Topic::BlinkCursor, window_id, self.pane_id));
+        self.scheduler.unschedule(TimerId::for_pane(Topic::BlinkTimeout, window_id, self.pane_id));
 
         // Reset blinking timeout.
         *self.cursor_blink_timed_out = false;
@@ -1652,7 +1785,7 @@ impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
         if blinking && self.terminal.is_focused {
             self.schedule_blinking();
             self.schedule_blinking_timeout();
-        } else {
+        } else if self.is_active_pane {
             self.display.cursor_hidden = false;
             *self.dirty = true;
         }
@@ -1660,8 +1793,8 @@ impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
 
     fn schedule_blinking(&mut self) {
         let window_id = self.display.window.id();
-        let timer_id = TimerId::new(Topic::BlinkCursor, window_id);
-        let event = Event::new(EventType::BlinkCursor, window_id);
+        let timer_id = TimerId::for_pane(Topic::BlinkCursor, window_id, self.pane_id);
+        let event = Event::for_pane(EventType::BlinkCursor, window_id, self.pane_id);
         let blinking_interval = Duration::from_millis(self.config.cursor.blink_interval());
         self.scheduler.schedule(event, blinking_interval, true, timer_id);
     }
@@ -1673,8 +1806,8 @@ impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
         }
 
         let window_id = self.display.window.id();
-        let event = Event::new(EventType::BlinkCursorTimeout, window_id);
-        let timer_id = TimerId::new(Topic::BlinkTimeout, window_id);
+        let event = Event::for_pane(EventType::BlinkCursorTimeout, window_id, self.pane_id);
+        let timer_id = TimerId::for_pane(Topic::BlinkTimeout, window_id, self.pane_id);
 
         self.scheduler.schedule(event, blinking_timeout, false, timer_id);
     }
@@ -1713,6 +1846,14 @@ impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
             self.mark_dirty();
         }
     }
+}
+
+/// Request closing a window with all of its panes.
+pub fn close_window(window: &mut Window, event_proxy: &EventLoopProxy<Event>) {
+    // User asked to close the window, so no need to hold it.
+    window.hold = false;
+
+    let _ = event_proxy.send_event(Event::new(EventType::CloseWindow, window.id()));
 }
 
 /// Identified purpose of the touch input.
@@ -1850,23 +1991,31 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
     pub fn handle_event(&mut self, event: WinitEvent<Event>) {
         match event {
             WinitEvent::UserEvent(Event { payload, .. }) => match payload {
+                // Ignore viewport changes for panes which aren't visible anymore.
+                payload if payload.requires_active_pane() && !self.ctx.is_active_pane => (),
                 EventType::SearchNext => self.ctx.goto_match(None),
                 EventType::Scroll(scroll) => self.ctx.scroll(scroll),
                 EventType::BlinkCursor => {
                     // Only change state when timeout isn't reached, since we could get
                     // BlinkCursor and BlinkCursorTimeout events at the same time.
-                    if !*self.ctx.cursor_blink_timed_out {
+                    //
+                    // Timers of panes which aren't visible anymore are ignored.
+                    if !*self.ctx.cursor_blink_timed_out && self.ctx.is_active_pane {
                         self.ctx.display.cursor_hidden ^= true;
                         *self.ctx.dirty = true;
                     }
                 },
                 EventType::BlinkCursorTimeout => {
                     // Disable blinking after timeout reached.
-                    let timer_id = TimerId::new(Topic::BlinkCursor, self.ctx.display.window.id());
+                    let window_id = self.ctx.display.window.id();
+                    let timer_id =
+                        TimerId::for_pane(Topic::BlinkCursor, window_id, self.ctx.pane_id);
                     self.ctx.scheduler.unschedule(timer_id);
                     *self.ctx.cursor_blink_timed_out = true;
-                    self.ctx.display.cursor_hidden = false;
-                    *self.ctx.dirty = true;
+                    if self.ctx.is_active_pane {
+                        self.ctx.display.cursor_hidden = false;
+                        *self.ctx.dirty = true;
+                    }
                 },
                 // Add message only if it's not already queued.
                 EventType::Message(message) if !self.ctx.message_buffer.is_queued(&message) => {
@@ -1875,25 +2024,39 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                 },
                 EventType::Terminal(event) => match event {
                     TerminalEvent::Title(title) => {
-                        if !self.ctx.preserve_title && self.ctx.config.window.dynamic_title {
-                            self.ctx.window().set_title(title);
+                        // The window always shows the title of its active pane.
+                        if !self.ctx.preserve_title
+                            && self.ctx.config.window.dynamic_title
+                            && self.ctx.is_active_pane
+                        {
+                            self.ctx.window().set_title(title.clone());
                         }
+                        *self.ctx.title = Some(title);
                     },
                     TerminalEvent::ResetTitle => {
                         let window_config = &self.ctx.config.window;
-                        if !self.ctx.preserve_title && window_config.dynamic_title {
+                        if !self.ctx.preserve_title
+                            && window_config.dynamic_title
+                            && self.ctx.is_active_pane
+                        {
                             self.ctx.display.window.set_title(window_config.identity.title.clone());
                         }
+                        *self.ctx.title = None;
                     },
                     TerminalEvent::Bell => {
                         // Set window urgency hint when window is not focused.
-                        let focused = self.ctx.terminal.is_focused;
+                        //
+                        // The focus of the terminal isn't used here, since the terminals of panes
+                        // which aren't visible are never focused.
+                        let focused = *self.ctx.window_focused;
                         if !focused && self.ctx.terminal.mode().contains(TermMode::URGENCY_HINTS) {
                             self.ctx.window().set_urgent(true);
                         }
 
-                        // Ring visual bell.
-                        self.ctx.display.visual_bell.ring();
+                        // Ring visual bell, unless the pane isn't visible.
+                        if self.ctx.is_active_pane {
+                            self.ctx.display.visual_bell.ring();
+                        }
 
                         // Execute bell command.
                         if let Some(bell_command) = &self.ctx.config.bell.command {
@@ -1909,12 +2072,12 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                         }
                     },
                     TerminalEvent::ClipboardStore(clipboard_type, content) => {
-                        if self.ctx.terminal.is_focused {
+                        if self.ctx.clipboard_access_allowed() {
                             self.ctx.clipboard.store(clipboard_type, content);
                         }
                     },
                     TerminalEvent::ClipboardLoad(clipboard_type, format) => {
-                        if self.ctx.terminal.is_focused {
+                        if self.ctx.clipboard_access_allowed() {
                             let text = format(self.ctx.clipboard.load(clipboard_type).as_str());
                             self.ctx.write_to_pty(text.into_bytes());
                         }
@@ -1933,7 +2096,11 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                         self.ctx.write_to_pty(text.into_bytes());
                     },
                     TerminalEvent::PtyWrite(text) => self.ctx.write_to_pty(text.into_bytes()),
-                    TerminalEvent::MouseCursorDirty => self.reset_mouse_cursor(),
+                    // The mouse cursor always matches the terminal of the active pane.
+                    TerminalEvent::MouseCursorDirty if self.ctx.is_active_pane => {
+                        self.reset_mouse_cursor()
+                    },
+                    TerminalEvent::MouseCursorDirty => (),
                     TerminalEvent::CursorBlinkingChange => self.ctx.update_cursor_blinking(),
                     TerminalEvent::Exit | TerminalEvent::ChildExit(_) | TerminalEvent::Wakeup => (),
                 },
@@ -1942,15 +2109,12 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                 EventType::Message(_)
                 | EventType::ConfigReload(_)
                 | EventType::CreateWindow(_)
+                | EventType::CloseWindow
                 | EventType::Frame => (),
             },
             WinitEvent::WindowEvent { event, .. } => {
                 match event {
-                    WindowEvent::CloseRequested => {
-                        // User asked to close the window, so no need to hold it.
-                        self.ctx.window().hold = false;
-                        self.ctx.terminal.exit();
-                    },
+                    WindowEvent::CloseRequested => self.ctx.close_window(),
                     WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                         let old_scale_factor =
                             mem::replace(&mut self.ctx.window().scale_factor, scale_factor);
@@ -1992,7 +2156,9 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                     },
                     WindowEvent::Touch(touch) => self.touch(touch),
                     WindowEvent::Focused(is_focused) => {
-                        self.ctx.terminal.is_focused = is_focused;
+                        *self.ctx.window_focused = is_focused;
+                        self.ctx.terminal.is_focused =
+                            pane_is_focused(is_focused, self.ctx.is_active_pane);
 
                         // When the unfocused hollow is used we must redraw on focus change.
                         if self.ctx.config.cursor.unfocused_hollow {
@@ -2082,21 +2248,143 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
 pub struct EventProxy {
     proxy: EventLoopProxy<Event>,
     window_id: WindowId,
+    pane_id: PaneId,
 }
 
 impl EventProxy {
-    pub fn new(proxy: EventLoopProxy<Event>, window_id: WindowId) -> Self {
-        Self { proxy, window_id }
+    pub fn new(proxy: EventLoopProxy<Event>, window_id: WindowId, pane_id: PaneId) -> Self {
+        Self { proxy, window_id, pane_id }
     }
 
     /// Send an event to the event loop.
     pub fn send_event(&self, event: EventType) {
-        let _ = self.proxy.send_event(Event::new(event, self.window_id));
+        let _ = self.proxy.send_event(Event::for_pane(event, self.window_id, self.pane_id));
     }
 }
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: TerminalEvent) {
-        let _ = self.proxy.send_event(Event::new(event.into(), self.window_id));
+        let _ = self.proxy.send_event(Event::for_pane(event.into(), self.window_id, self.pane_id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use winit::event::DeviceId;
+
+    use crate::message_bar::MessageType;
+
+    fn window_id() -> WindowId {
+        WindowId::from(1)
+    }
+
+    fn route(event: Event) -> Route {
+        WinitEvent::from(event).route()
+    }
+
+    #[test]
+    fn pane_events_are_routed_to_their_pane() {
+        let pane_id = PaneId::next();
+
+        let clipboard_store = TerminalEvent::ClipboardStore(ClipboardType::Clipboard, "x".into());
+        let payloads = [
+            EventType::Terminal(TerminalEvent::Bell),
+            EventType::Terminal(TerminalEvent::Title("title".into())),
+            EventType::Terminal(clipboard_store),
+            EventType::Terminal(TerminalEvent::PtyWrite("reply".into())),
+            EventType::BlinkCursor,
+            EventType::BlinkCursorTimeout,
+            EventType::SearchNext,
+            EventType::Scroll(Scroll::Delta(1)),
+        ];
+
+        for payload in payloads {
+            assert_eq!(route(Event::for_pane(payload, window_id(), pane_id)), Route::Pane(pane_id));
+        }
+    }
+
+    #[test]
+    fn terminal_events_without_pane_are_never_handled() {
+        let terminal_events = [
+            TerminalEvent::Bell,
+            TerminalEvent::Title("title".into()),
+            TerminalEvent::ResetTitle,
+            TerminalEvent::ClipboardStore(ClipboardType::Clipboard, "x".into()),
+            TerminalEvent::PtyWrite("reply".into()),
+            TerminalEvent::MouseCursorDirty,
+            TerminalEvent::CursorBlinkingChange,
+            TerminalEvent::Wakeup,
+            TerminalEvent::Exit,
+        ];
+
+        // Falling back to the active pane would grant it the privileges of another terminal.
+        for terminal_event in terminal_events {
+            let payload = EventType::Terminal(terminal_event);
+            assert_eq!(route(Event::new(payload.clone(), window_id())), Route::Discard);
+            assert_eq!(route(Event::new(payload, None)), Route::Discard);
+        }
+    }
+
+    #[test]
+    fn window_events_are_routed_to_active_pane() {
+        let message = EventType::Message(Message::new("message".into(), MessageType::Warning));
+        assert_eq!(route(Event::new(message.clone(), window_id())), Route::Active);
+        assert_eq!(route(Event::new(message, None)), Route::Active);
+        assert_eq!(route(Event::new(EventType::Frame, window_id())), Route::Active);
+
+        let events = [
+            WindowEvent::Focused(true),
+            WindowEvent::CloseRequested,
+            WindowEvent::CursorLeft { device_id: DeviceId::dummy() },
+        ];
+        for event in events {
+            let event = WinitEvent::<Event>::WindowEvent { window_id: window_id(), event };
+            assert_eq!(event.route(), Route::Active);
+        }
+
+        assert_eq!(WinitEvent::<Event>::AboutToWait.route(), Route::Active);
+    }
+
+    #[test]
+    fn timer_events_without_pane_are_never_handled() {
+        let payloads = [
+            EventType::Scroll(Scroll::Delta(1)),
+            EventType::SearchNext,
+            EventType::BlinkCursor,
+            EventType::BlinkCursorTimeout,
+        ];
+
+        // Timers are always scheduled for the pane they belong to.
+        for payload in payloads {
+            assert_eq!(route(Event::new(payload.clone(), window_id())), Route::Discard);
+            assert_eq!(route(Event::new(payload.clone(), None)), Route::Discard);
+
+            let pane_id = PaneId::next();
+            assert_eq!(route(Event::for_pane(payload, window_id(), pane_id)), Route::Pane(pane_id));
+        }
+    }
+
+    #[test]
+    fn scrolling_and_search_timers_require_active_pane() {
+        // Both change the viewport, which is only valid for the pane the user is looking at.
+        assert!(EventType::Scroll(Scroll::Delta(1)).requires_active_pane());
+        assert!(EventType::SearchNext.requires_active_pane());
+
+        // Background panes still have to answer their terminal and track their own blinking.
+        let other_payloads = [
+            EventType::Terminal(TerminalEvent::PtyWrite("reply".into())),
+            EventType::Terminal(TerminalEvent::Title("title".into())),
+            EventType::Terminal(TerminalEvent::Bell),
+            EventType::Terminal(TerminalEvent::CursorBlinkingChange),
+            EventType::BlinkCursor,
+            EventType::BlinkCursorTimeout,
+            EventType::Message(Message::new("message".into(), MessageType::Warning)),
+            EventType::Frame,
+        ];
+        for payload in other_payloads {
+            assert!(!payload.requires_active_pane(), "{payload:?}");
+        }
     }
 }

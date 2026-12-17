@@ -63,7 +63,7 @@ impl HintState {
     }
 
     /// Cancel the hint highlighting process.
-    fn stop(&mut self) {
+    pub fn stop(&mut self) {
         self.matches.clear();
         self.labels.clear();
         self.keys.clear();

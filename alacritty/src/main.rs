@@ -27,6 +27,7 @@ use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
 use alacritty_terminal::tty;
 
+mod batch;
 mod cli;
 mod clipboard;
 mod config;
@@ -39,6 +40,7 @@ mod logging;
 mod macos;
 mod message_bar;
 mod migrate;
+mod pane;
 #[cfg(windows)]
 mod panic;
 #[cfg(unix)]

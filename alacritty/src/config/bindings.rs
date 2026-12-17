@@ -223,6 +223,18 @@ pub enum Action {
     /// Create new window in a tab.
     CreateNewTab,
 
+    /// Create a new pane in the current window.
+    CreateNewPane,
+
+    /// Focus the next pane of the current window.
+    FocusNextPane,
+
+    /// Focus the previous pane of the current window.
+    FocusPreviousPane,
+
+    /// Close the active pane of the current window.
+    ClosePane,
+
     /// Toggle fullscreen.
     ToggleFullscreen,
 
@@ -536,12 +548,42 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
         Enter, ModifiersState::SHIFT,       +BindingMode::SEARCH, ~BindingMode::VI; SearchAction::SearchFocusPrevious;
     );
 
+    // Don't add any platform bindings for tests since they are commented-out by default.
+    #[cfg(not(test))]
     bindings.extend(platform_key_bindings());
+
+    bindings.extend(pane_key_bindings());
 
     bindings
 }
 
-#[cfg(not(any(target_os = "macos", test)))]
+/// Bindings for managing the panes of a window.
+#[cfg(not(target_os = "macos"))]
+pub fn pane_key_bindings() -> Vec<KeyBinding> {
+    bindings!(
+        KeyBinding;
+        "d",    ModifiersState::CONTROL | ModifiersState::SHIFT;                                         Action::CreateNewPane;
+        "}",    ModifiersState::CONTROL | ModifiersState::SHIFT;                                         Action::FocusNextPane;
+        "{",    ModifiersState::CONTROL | ModifiersState::SHIFT;                                         Action::FocusPreviousPane;
+        Tab,    ModifiersState::CONTROL;                                                                 Action::FocusNextPane;
+        Tab,    ModifiersState::CONTROL | ModifiersState::SHIFT;                                         Action::FocusPreviousPane;
+        "w",    ModifiersState::CONTROL | ModifiersState::SHIFT;                                         Action::ClosePane;
+    )
+}
+
+/// Bindings for managing the panes of a window.
+#[cfg(target_os = "macos")]
+pub fn pane_key_bindings() -> Vec<KeyBinding> {
+    bindings!(
+        KeyBinding;
+        "d",    ModifiersState::SUPER;                                         Action::CreateNewPane;
+        "]",    ModifiersState::SUPER;                                         Action::FocusNextPane;
+        "[",    ModifiersState::SUPER;                                         Action::FocusPreviousPane;
+        "w",    ModifiersState::SUPER | ModifiersState::SHIFT;                 Action::ClosePane;
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
 fn common_keybindings() -> Vec<KeyBinding> {
     bindings!(
         KeyBinding;
@@ -561,12 +603,12 @@ fn common_keybindings() -> Vec<KeyBinding> {
     )
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", test)))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn platform_key_bindings() -> Vec<KeyBinding> {
     common_keybindings()
 }
 
-#[cfg(all(target_os = "windows", not(test)))]
+#[cfg(target_os = "windows")]
 pub fn platform_key_bindings() -> Vec<KeyBinding> {
     let mut bindings = bindings!(
         KeyBinding;
@@ -576,7 +618,7 @@ pub fn platform_key_bindings() -> Vec<KeyBinding> {
     bindings
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(target_os = "macos")]
 pub fn platform_key_bindings() -> Vec<KeyBinding> {
     bindings!(
         KeyBinding;
@@ -618,12 +660,6 @@ pub fn platform_key_bindings() -> Vec<KeyBinding> {
         "+" => KeyLocation::Numpad, ModifiersState::SUPER;                     Action::IncreaseFontSize;
         "-" => KeyLocation::Numpad, ModifiersState::SUPER;                     Action::DecreaseFontSize;
     )
-}
-
-// Don't return any bindings for tests since they are commented-out by default.
-#[cfg(test)]
-pub fn platform_key_bindings() -> Vec<KeyBinding> {
-    vec![]
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1250,6 +1286,8 @@ mod tests {
 
     use winit::keyboard::ModifiersState;
 
+    use crate::config::ui_config::Hints;
+
     type MockBinding = Binding<usize>;
 
     impl Default for MockBinding {
@@ -1448,5 +1486,153 @@ mod tests {
         assert!(binding.is_triggered_by(BindingMode::VI, mods, &t));
         assert!(!binding.is_triggered_by(BindingMode::ALT_SCREEN, mods, &t));
         assert!(!binding.is_triggered_by(BindingMode::ALT_SCREEN | BindingMode::VI, mods, &t));
+    }
+
+    /// Actions for managing panes.
+    const PANE_ACTIONS: [Action; 4] = [
+        Action::CreateNewPane,
+        Action::FocusNextPane,
+        Action::FocusPreviousPane,
+        Action::ClosePane,
+    ];
+
+    /// Check if a key press is bound to an action in the supplied mode.
+    ///
+    /// The key must be the character reported for the key press after applying `Shift`, with
+    /// letters in lowercase.
+    fn triggers(mode: BindingMode, mods: ModifiersState, key: &str, action: &Action) -> bool {
+        triggers_key(mode, mods, Key::Character(key.into()), action)
+    }
+
+    /// Check if the press of any key is bound to an action in the supplied mode.
+    fn triggers_key(mode: BindingMode, mods: ModifiersState, key: Key, action: &Action) -> bool {
+        let key = BindingKey::Keycode { key, location: KeyLocation::Standard };
+
+        let mut bindings = default_key_bindings();
+        bindings.extend(platform_key_bindings());
+
+        let mut actions = bindings
+            .iter()
+            .filter(|binding| binding.is_triggered_by(mode, mods, &key))
+            .map(|binding| &binding.action);
+        actions.any(|triggered| triggered == action)
+    }
+
+    #[test]
+    fn pane_actions_deserialize() {
+        let names = ["CreateNewPane", "FocusNextPane", "FocusPreviousPane", "ClosePane"];
+
+        for (name, action) in names.into_iter().zip(PANE_ACTIONS) {
+            let binding = format!("key = \"A\"\nmods = \"Control\"\naction = \"{name}\"");
+            let binding: KeyBinding = toml::from_str(&binding).unwrap();
+
+            assert_eq!(binding.action, action);
+        }
+    }
+
+    #[test]
+    fn default_bindings_have_expected_bindings_for_each_pane_action() {
+        let bindings = default_key_bindings();
+
+        // Outside of macOS the bracket keys might require `AltGr`, so changing the focus has an
+        // additional binding which doesn't depend on the keyboard layout.
+        let focus_bindings = if cfg!(target_os = "macos") { 1 } else { 2 };
+        let expected = [
+            (Action::CreateNewPane, 1),
+            (Action::FocusNextPane, focus_bindings),
+            (Action::FocusPreviousPane, focus_bindings),
+            (Action::ClosePane, 1),
+        ];
+        assert_eq!(expected.len(), PANE_ACTIONS.len());
+
+        for (action, expected_count) in expected {
+            let count = bindings.iter().filter(|binding| binding.action == action).count();
+            assert_eq!(count, expected_count, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn pane_bindings_do_not_collide_with_default_bindings() {
+        let mut bindings = default_key_bindings();
+        bindings.extend(platform_key_bindings());
+
+        // Hints are bound through their own configuration section.
+        let hints = Hints::default();
+        for hint in &hints.enabled {
+            if let Some(binding) = &hint.binding {
+                bindings.push(binding.key_binding(hint).clone());
+            }
+        }
+        assert!(bindings.iter().any(|binding| matches!(binding.action, Action::Hint(_))));
+
+        for pane_binding in pane_key_bindings() {
+            let colliding: Vec<_> = bindings
+                .iter()
+                .filter(|binding| binding.triggers_match(&pane_binding))
+                .map(|binding| &binding.action)
+                .collect();
+
+            // The only binding with the same trigger is the pane binding itself.
+            assert_eq!(colliding, [&pane_binding.action]);
+        }
+    }
+
+    #[test]
+    fn pane_bindings_do_not_collide_with_each_other() {
+        let bindings = pane_key_bindings();
+
+        for (i, binding) in bindings.iter().enumerate() {
+            for other in &bindings[i + 1..] {
+                assert!(!binding.triggers_match(other), "{binding:?} collides with {other:?}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pane_bindings_match_reported_keys() {
+        let command = ModifiersState::SUPER;
+        let command_shift = ModifiersState::SUPER | ModifiersState::SHIFT;
+
+        // Pane bindings are available in all modes.
+        let modes = [BindingMode::empty(), BindingMode::VI, BindingMode::SEARCH | BindingMode::VI];
+        for mode in modes {
+            assert!(triggers(mode, command, "d", &Action::CreateNewPane));
+            assert!(triggers(mode, command, "]", &Action::FocusNextPane));
+            assert!(triggers(mode, command, "[", &Action::FocusPreviousPane));
+            assert!(triggers(mode, command_shift, "w", &Action::ClosePane));
+        }
+
+        // Closing the window keeps its own binding.
+        assert!(triggers(BindingMode::empty(), command, "w", &Action::Quit));
+        assert!(!triggers(BindingMode::empty(), command, "w", &Action::ClosePane));
+        assert!(!triggers(BindingMode::empty(), command_shift, "w", &Action::Quit));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn pane_bindings_match_reported_keys() {
+        let control_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+
+        // Pane bindings are available in all modes.
+        let modes = [BindingMode::empty(), BindingMode::VI, BindingMode::SEARCH | BindingMode::VI];
+        for mode in modes {
+            assert!(triggers(mode, control_shift, "d", &Action::CreateNewPane));
+            assert!(triggers(mode, control_shift, "w", &Action::ClosePane));
+
+            // With `Shift` held, the bracket keys are reported as their shifted characters.
+            assert!(triggers(mode, control_shift, "}", &Action::FocusNextPane));
+            assert!(triggers(mode, control_shift, "{", &Action::FocusPreviousPane));
+            assert!(!triggers(mode, control_shift, "]", &Action::FocusNextPane));
+            assert!(!triggers(mode, control_shift, "[", &Action::FocusPreviousPane));
+
+            // The focus can also be changed without relying on the keyboard layout.
+            let tab = Key::Named(NamedKey::Tab);
+            let control = ModifiersState::CONTROL;
+            assert!(triggers_key(mode, control, tab.clone(), &Action::FocusNextPane));
+            assert!(triggers_key(mode, control_shift, tab.clone(), &Action::FocusPreviousPane));
+            assert!(!triggers_key(mode, control, tab.clone(), &Action::FocusPreviousPane));
+            assert!(!triggers_key(mode, control_shift, tab, &Action::FocusNextPane));
+        }
     }
 }

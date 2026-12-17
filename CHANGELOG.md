@@ -18,6 +18,19 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 ### Added
 
 - macOS window menu and associated key bindings
+- Panes to run multiple shells in one window, with only the active pane being displayed
+- `CreateNewPane` key binding action, bound to `Ctrl+Shift+D` (`Cmd+D` on macOS)
+- `FocusNextPane` key binding action, bound to `Ctrl+Shift+}` and `Ctrl+Tab` (`Cmd+]` on macOS)
+- `FocusPreviousPane` key binding action, bound to `Ctrl+Shift+{` and `Ctrl+Shift+Tab`
+    (`Cmd+[` on macOS)
+- `ClosePane` key binding action, bound to `Ctrl+Shift+W` (`Cmd+Shift+W` on macOS)
+
+### Changed
+
+- `Ctrl+Shift+D`, `Ctrl+Shift+W`, `Ctrl+Shift+{`, `Ctrl+Shift+}`, `Ctrl+Tab` and `Ctrl+Shift+Tab`
+    are bound to pane actions on Linux/BSD/Windows and not sent to the application anymore
+- `Cmd+D`, `Cmd+[`, `Cmd+]` and `Cmd+Shift+W` are bound to pane actions on macOS and not sent to
+    the application anymore
 
 ### Fixed
 

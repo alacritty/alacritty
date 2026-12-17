@@ -436,6 +436,30 @@ configuration. See *alacritty*(5) for full configuration format documentation.
 :  _"Control"_
 :[
 :  _"DecreaseFontSize"_
+|  _"D"_
+:  _"Control|Shift"_
+:[
+:  _"CreateNewPane"_
+|  _"}"_
+:  _"Control|Shift"_
+:[
+:  _"FocusNextPane"_
+|  _"{"_
+:  _"Control|Shift"_
+:[
+:  _"FocusPreviousPane"_
+|  _"Tab"_
+:  _"Control"_
+:[
+:  _"FocusNextPane"_
+|  _"Tab"_
+:  _"Control|Shift"_
+:[
+:  _"FocusPreviousPane"_
+|  _"W"_
+:  _"Control|Shift"_
+:[
+:  _"ClosePane"_
 
 ## Windows only
 
@@ -594,6 +618,22 @@ configuration. See *alacritty*(5) for full configuration format documentation.
 :  _"Command"_
 :[
 :  _"SelectLastTab"_
+|  _"D"_
+:  _"Command"_
+:[
+:  _"CreateNewPane"_
+|  _"]"_
+:  _"Command"_
+:[
+:  _"FocusNextPane"_
+|  _"["_
+:  _"Command"_
+:[
+:  _"FocusPreviousPane"_
+|  _"W"_
+:  _"Command|Shift"_
+:[
+:  _"ClosePane"_
 
 # SEE ALSO
 

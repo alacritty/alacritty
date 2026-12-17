@@ -852,6 +852,19 @@ _https://docs.rs/winit/latest/winit/keyboard/enum.Key.html#variant.Dead_
 			Spawn a new instance of Alacritty.
 		*CreateNewWindow*
 			Create a new Alacritty window.
+		*CreateNewPane*
+			Create a new pane in the current window and switch to it. Panes are
+			independent terminals sharing one window, only the active pane is
+			displayed. The new pane runs the shell set in _terminal.shell_.
+		*FocusNextPane*
+			Switch to the next pane of the current window, or to the first pane
+			when the last one is active.
+		*FocusPreviousPane*
+			Switch to the previous pane of the current window, or to the last
+			pane when the first one is active.
+		*ClosePane*
+			Close the active pane of the current window, terminating its shell.
+			Closing the last pane closes the window.
 		*ToggleFullscreen*
 			Toggle fullscreen.
 		*ToggleMaximized*

@@ -12,11 +12,9 @@ use std::process::{Command, Stdio};
 #[cfg(not(windows))]
 use {
     std::os::unix::process::CommandExt,
-    std::os::unix::io::RawFd,
+    std::path::PathBuf,
 };
 
-#[cfg(not(windows))]
-use alacritty_terminal::tty::foreground_process_path;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
 
@@ -42,12 +40,13 @@ where
 }
 
 /// Start a new process in the background.
+///
+/// The process is started in the supplied working directory, if there is one.
 #[cfg(not(windows))]
 pub fn spawn_daemon<I, S>(
     program: &str,
     args: I,
-    master_fd: RawFd,
-    shell_pid: u32,
+    working_directory: Option<PathBuf>,
 ) -> io::Result<()>
 where
     I: IntoIterator<Item = S> + Copy,
@@ -56,9 +55,8 @@ where
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
 
-    let working_directory = foreground_process_path(master_fd, shell_pid)
-        .ok()
-        .and_then(|path| CString::new(path.into_os_string().into_vec()).ok());
+    let working_directory =
+        working_directory.and_then(|path| CString::new(path.into_os_string().into_vec()).ok());
 
     unsafe {
         command

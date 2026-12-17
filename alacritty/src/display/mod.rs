@@ -1046,6 +1046,21 @@ impl Display {
         self.damage_tracker.swap_damage();
     }
 
+    /// Reset all state which is only valid for the terminal drawn last.
+    ///
+    /// This must be called before a different terminal is drawn by this display.
+    pub fn reset_terminal_state(&mut self) {
+        self.hint_state.stop();
+        self.highlighted_hint = None;
+        self.vi_highlighted_hint = None;
+        self.hint_mouse_point = None;
+        self.ime.set_preedit(None);
+        self.cursor_hidden = false;
+
+        // Nothing of the previous frame can be reused.
+        self.damage_tracker.frame().mark_fully_damaged();
+    }
+
     /// Update to a new configuration.
     pub fn update_config(&mut self, config: &UiConfig) {
         self.damage_tracker.debug = config.debug.highlight_damage;

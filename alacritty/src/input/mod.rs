@@ -48,6 +48,7 @@ use crate::event::{
     ClickState, Event, EventType, InlineSearchState, Mouse, TouchPurpose, TouchZoom,
 };
 use crate::message_bar::{self, Message};
+use crate::pane::{PaneId, PaneOp};
 use crate::scheduler::{Scheduler, TimerId, Topic};
 
 pub mod keyboard;
@@ -70,6 +71,15 @@ const MAX_TAP_DISTANCE: f64 = 20.;
 /// Threshold used for double_click/triple_click.
 const CLICK_THRESHOLD: Duration = Duration::from_millis(400);
 
+/// Escape sequence reporting a focus change to a terminal, if it has requested these reports.
+pub fn focus_report(mode: TermMode, is_focused: bool) -> Option<&'static [u8]> {
+    if !mode.contains(TermMode::FOCUS_IN_OUT) {
+        return None;
+    }
+
+    Some(if is_focused { b"\x1b[I" } else { b"\x1b[O" })
+}
+
 /// Processes input from winit.
 ///
 /// An escape sequence may be emitted in case specific keys or key combinations
@@ -83,6 +93,9 @@ pub trait ActionContext<T: EventListener> {
     fn write_to_pty<B: Into<Cow<'static, [u8]>>>(&self, _data: B) {}
     fn mark_dirty(&mut self) {}
     fn size_info(&self) -> SizeInfo;
+    fn pane_id(&self) -> PaneId;
+    fn queue_pane_op(&mut self, _op: PaneOp) {}
+    fn close_window(&mut self) {}
     fn copy_selection(&mut self, _ty: ClipboardType) {}
     fn start_selection(&mut self, _ty: SelectionType, _point: Point, _side: Side) {}
     fn toggle_selection(&mut self, _ty: SelectionType, _point: Point, _side: Side) {}
@@ -343,10 +356,7 @@ impl<T: EventListener> Execute<T> for Action {
             #[cfg(not(target_os = "macos"))]
             Action::Hide => ctx.window().set_visible(false),
             Action::Minimize => ctx.window().set_minimized(true),
-            Action::Quit => {
-                ctx.window().hold = false;
-                ctx.terminal_mut().exit();
-            },
+            Action::Quit => ctx.close_window(),
             Action::IncreaseFontSize => ctx.change_font_size(FONT_SIZE_STEP),
             Action::DecreaseFontSize => ctx.change_font_size(-FONT_SIZE_STEP),
             Action::ResetFontSize => ctx.reset_font_size(),
@@ -406,6 +416,13 @@ impl<T: EventListener> Execute<T> for Action {
             #[cfg(not(target_os = "macos"))]
             Action::CreateNewWindow => ctx.create_new_window(),
             Action::SpawnNewInstance => ctx.spawn_new_instance(),
+            Action::CreateNewPane => ctx.queue_pane_op(PaneOp::Create),
+            Action::FocusNextPane => ctx.queue_pane_op(PaneOp::FocusNext),
+            Action::FocusPreviousPane => ctx.queue_pane_op(PaneOp::FocusPrevious),
+            Action::ClosePane => {
+                let pane_id = ctx.pane_id();
+                ctx.queue_pane_op(PaneOp::Close(pane_id));
+            },
             #[cfg(target_os = "macos")]
             Action::CreateNewWindow => ctx.create_new_window(None),
             #[cfg(target_os = "macos")]
@@ -713,7 +730,9 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         }
         self.ctx.display().highlighted_hint = hint;
 
-        let timer_id = TimerId::new(Topic::SelectionScrolling, self.ctx.window().id());
+        let pane_id = self.ctx.pane_id();
+        let timer_id =
+            TimerId::for_pane(Topic::SelectionScrolling, self.ctx.window().id(), pane_id);
         self.ctx.scheduler_mut().unschedule(timer_id);
 
         if let MouseButton::Left | MouseButton::Right = button {
@@ -828,11 +847,8 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
     }
 
     pub fn on_focus_change(&mut self, is_focused: bool) {
-        if self.ctx.terminal().mode().contains(TermMode::FOCUS_IN_OUT) {
-            let chr = if is_focused { "I" } else { "O" };
-
-            let msg = format!("\x1b[{chr}");
-            self.ctx.write_to_pty(msg.into_bytes());
+        if let Some(report) = focus_report(*self.ctx.terminal().mode(), is_focused) {
+            self.ctx.write_to_pty(report);
         }
     }
 
@@ -1117,6 +1133,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         let scale_factor = self.ctx.window().scale_factor;
         let size = self.ctx.size_info();
         let window_id = self.ctx.window().id();
+        let pane_id = self.ctx.pane_id();
         let scheduler = self.ctx.scheduler_mut();
 
         // Scale constants by DPI.
@@ -1134,15 +1151,16 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         } else if mouse_y >= start_bottom {
             start_bottom - mouse_y - step
         } else {
-            scheduler.unschedule(TimerId::new(Topic::SelectionScrolling, window_id));
+            scheduler.unschedule(TimerId::for_pane(Topic::SelectionScrolling, window_id, pane_id));
             return;
         };
 
         // Scale number of lines scrolled based on distance to boundary.
-        let event = Event::new(EventType::Scroll(Scroll::Delta(delta / step)), Some(window_id));
+        let event =
+            Event::for_pane(EventType::Scroll(Scroll::Delta(delta / step)), window_id, pane_id);
 
         // Schedule event.
-        let timer_id = TimerId::new(Topic::SelectionScrolling, window_id);
+        let timer_id = TimerId::for_pane(Topic::SelectionScrolling, window_id, pane_id);
         scheduler.unschedule(timer_id);
         scheduler.schedule(event, SELECTION_SCROLLING_INTERVAL, true, timer_id);
     }
@@ -1175,6 +1193,9 @@ mod tests {
         pub modifiers: Modifiers,
         config: &'a UiConfig,
         inline_search_state: &'a mut InlineSearchState,
+        pane_id: PaneId,
+        pane_ops: Vec<PaneOp>,
+        close_window_requests: usize,
     }
 
     impl<T: EventListener> super::ActionContext<T> for ActionContext<'_, T> {
@@ -1209,6 +1230,18 @@ mod tests {
 
         fn size_info(&self) -> SizeInfo {
             *self.size_info
+        }
+
+        fn pane_id(&self) -> PaneId {
+            self.pane_id
+        }
+
+        fn queue_pane_op(&mut self, op: PaneOp) {
+            self.pane_ops.push(op);
+        }
+
+        fn close_window(&mut self) {
+            self.close_window_requests += 1;
         }
 
         fn selection_is_empty(&self) -> bool {
@@ -1324,6 +1357,9 @@ mod tests {
                     message_buffer: &mut message_buffer,
                     inline_search_state: &mut inline_search_state,
                     config: &cfg,
+                    pane_id: PaneId::next(),
+                    pane_ops: Vec::new(),
+                    close_window_requests: 0,
                 };
 
                 let mut processor = Processor::new(context);
@@ -1344,6 +1380,83 @@ mod tests {
                 assert_eq!(processor.ctx.mouse.click_state, $end_state);
             }
         }
+    }
+
+    /// Execute actions and return the requested pane operations and window close requests.
+    fn execute_actions(pane_id: PaneId, actions: &[Action]) -> (Vec<PaneOp>, usize) {
+        let mut clipboard = Clipboard::new_nop();
+        let cfg = UiConfig::default();
+        let size = SizeInfo::new(21.0, 51.0, 3.0, 3.0, 0., 0., false);
+
+        let mut terminal = Term::new(cfg.term_options(), &size, MockEventProxy);
+        let mut mouse = Mouse::default();
+        let mut inline_search_state = InlineSearchState::default();
+        let mut message_buffer = MessageBuffer::default();
+
+        let mut context = ActionContext {
+            terminal: &mut terminal,
+            mouse: &mut mouse,
+            size_info: &size,
+            clipboard: &mut clipboard,
+            modifiers: Default::default(),
+            message_buffer: &mut message_buffer,
+            inline_search_state: &mut inline_search_state,
+            config: &cfg,
+            pane_id,
+            pane_ops: Vec::new(),
+            close_window_requests: 0,
+        };
+
+        for action in actions {
+            action.execute(&mut context);
+        }
+
+        (context.pane_ops, context.close_window_requests)
+    }
+
+    #[test]
+    fn focus_report_requires_focus_reporting() {
+        assert_eq!(focus_report(TermMode::FOCUS_IN_OUT, true), Some(&b"\x1b[I"[..]));
+        assert_eq!(focus_report(TermMode::FOCUS_IN_OUT, false), Some(&b"\x1b[O"[..]));
+
+        assert_eq!(focus_report(TermMode::empty(), true), None);
+        assert_eq!(focus_report(TermMode::all() - TermMode::FOCUS_IN_OUT, false), None);
+    }
+
+    #[test]
+    fn pane_actions_request_pane_operations() {
+        let pane_id = PaneId::next();
+
+        let actions = [
+            Action::CreateNewPane,
+            Action::FocusNextPane,
+            Action::FocusPreviousPane,
+            Action::ClosePane,
+        ];
+        let (pane_ops, close_window_requests) = execute_actions(pane_id, &actions);
+
+        // The pane to close is the one which has handled the action.
+        let expected =
+            [PaneOp::Create, PaneOp::FocusNext, PaneOp::FocusPrevious, PaneOp::Close(pane_id)];
+        assert_eq!(pane_ops, expected);
+        assert_eq!(close_window_requests, 0);
+    }
+
+    #[test]
+    fn quit_closes_window_instead_of_pane() {
+        let (pane_ops, close_window_requests) = execute_actions(PaneId::next(), &[Action::Quit]);
+
+        assert_eq!(pane_ops, []);
+        assert_eq!(close_window_requests, 1);
+    }
+
+    #[test]
+    fn other_actions_request_no_pane_operations() {
+        let actions = [Action::ClearLogNotice, Action::ScrollLineUp, Action::ReceiveChar];
+        let (pane_ops, close_window_requests) = execute_actions(PaneId::next(), &actions);
+
+        assert_eq!(pane_ops, []);
+        assert_eq!(close_window_requests, 0);
     }
 
     macro_rules! test_process_binding {
