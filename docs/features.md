@@ -85,6 +85,14 @@ Alacritty supports running multiple terminal emulators from the same Alacritty
 instance. New windows can be created either by using the `CreateNewWindow`
 keybinding action, or by executing the `alacritty msg create-window` subcommand.
 
+The `FocusNextWindow` and `FocusPreviousWindow` keybinding actions switch
+between the windows of an instance, in the order the windows were created in
+and wrapping around at both ends. On macOS they are bound to <kbd>Command</kbd>
+<kbd>Option</kbd> <kbd>]</kbd> and <kbd>Command</kbd> <kbd>Option</kbd>
+<kbd>[</kbd>, while they have no default binding on other platforms. A
+minimized window is restored when it is switched to. Switching windows is not
+supported on Wayland.
+
 ## Panes
 
 Every window can be split into multiple panes, which are shown side by side.

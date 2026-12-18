@@ -45,7 +45,7 @@ use crate::display::hint::HintMatch;
 use crate::display::window::{ImeInhibitor, Window};
 use crate::display::{Display, PaneView, SizeInfo};
 use crate::event::{
-    ClickState, Event, EventType, InlineSearchState, Mouse, TouchPurpose, TouchZoom,
+    ClickState, CycleDirection, Event, EventType, InlineSearchState, Mouse, TouchPurpose, TouchZoom,
 };
 use crate::layout::{Rect, SplitDirection};
 use crate::message_bar::{self, Message};
@@ -161,6 +161,7 @@ pub trait ActionContext<T: EventListener> {
     fn create_new_window(&mut self, _tabbing_id: Option<String>) {}
     #[cfg(not(target_os = "macos"))]
     fn create_new_window(&mut self) {}
+    fn focus_window(&mut self, _direction: CycleDirection) {}
     fn change_font_size(&mut self, _delta: f32) {}
     fn reset_font_size(&mut self) {}
     fn pop_message(&mut self) {}
@@ -461,6 +462,8 @@ impl<T: EventListener> Execute<T> for Action {
             #[cfg(not(target_os = "macos"))]
             Action::CreateNewWindow => ctx.create_new_window(),
             Action::SpawnNewInstance => ctx.spawn_new_instance(),
+            Action::FocusNextWindow => ctx.focus_window(CycleDirection::Next),
+            Action::FocusPreviousWindow => ctx.focus_window(CycleDirection::Previous),
             Action::CreateNewPane => ctx.queue_pane_op(PaneOp::Create),
             Action::SplitRight => ctx.queue_pane_op(PaneOp::Split(SplitDirection::Right)),
             Action::SplitDown => ctx.queue_pane_op(PaneOp::Split(SplitDirection::Down)),

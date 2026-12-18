@@ -27,6 +27,8 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 - `FocusPreviousPane` key binding action, bound to `Ctrl+Shift+{` and `Ctrl+Shift+Tab`
     (`Cmd+[` on macOS)
 - `ClosePane` key binding action, bound to `Ctrl+Shift+W` (`Cmd+Shift+W` on macOS)
+- `FocusNextWindow` and `FocusPreviousWindow` key binding actions to switch between the windows
+    of an Alacritty instance, bound to `Cmd+Option+]` and `Cmd+Option+[` on macOS
 
 ### Changed
 
@@ -35,6 +37,8 @@ Notable changes to the `alacritty_terminal` crate are documented in its
     application anymore
 - `Cmd+D`, `Cmd+Shift+D`, `Cmd+[`, `Cmd+]` and `Cmd+Shift+W` are bound to pane actions on macOS
     and not sent to the application anymore
+- `Cmd+Option+[` and `Cmd+Option+]` are bound to window actions on macOS and not sent to the
+    application anymore
 
 ### Fixed
 

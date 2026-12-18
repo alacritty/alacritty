@@ -220,6 +220,12 @@ pub enum Action {
     /// Create a new Alacritty window.
     CreateNewWindow,
 
+    /// Focus the next Alacritty window.
+    FocusNextWindow,
+
+    /// Focus the previous Alacritty window.
+    FocusPreviousWindow,
+
     /// Create new window in a tab.
     CreateNewTab,
 
@@ -655,6 +661,8 @@ pub fn platform_key_bindings() -> Vec<KeyBinding> {
         "v",    ModifiersState::SUPER, ~BindingMode::VI;                       Action::Paste;
         "v",    ModifiersState::SUPER, +BindingMode::VI, +BindingMode::SEARCH; Action::Paste;
         "n",    ModifiersState::SUPER;                                         Action::CreateNewWindow;
+        "]",    ModifiersState::SUPER | ModifiersState::ALT;                   Action::FocusNextWindow;
+        "[",    ModifiersState::SUPER | ModifiersState::ALT;                   Action::FocusPreviousWindow;
         "f",    ModifiersState::CONTROL | ModifiersState::SUPER;               Action::ToggleFullscreen;
         "c",    ModifiersState::SUPER;                                         Action::Copy;
         "c",    ModifiersState::SUPER, +BindingMode::VI, ~BindingMode::SEARCH; Action::ClearSelection;
@@ -1634,6 +1642,53 @@ mod tests {
         assert!(triggers(BindingMode::empty(), command, "w", &Action::Quit));
         assert!(!triggers(BindingMode::empty(), command, "w", &Action::ClosePane));
         assert!(!triggers(BindingMode::empty(), command_shift, "w", &Action::Quit));
+    }
+
+    #[test]
+    fn window_focus_actions_deserialize() {
+        let actions = [
+            ("FocusNextWindow", Action::FocusNextWindow),
+            ("FocusPreviousWindow", Action::FocusPreviousWindow),
+        ];
+
+        for (name, action) in actions {
+            let binding = format!("key = \"A\"\nmods = \"Control\"\naction = \"{name}\"");
+            let binding: KeyBinding = toml::from_str(&binding).unwrap();
+
+            assert_eq!(binding.action, action);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn window_focus_bindings_match_reported_keys() {
+        let command = ModifiersState::SUPER;
+        let command_shift = ModifiersState::SUPER | ModifiersState::SHIFT;
+        let command_option = ModifiersState::SUPER | ModifiersState::ALT;
+
+        // Windows can be switched in all modes.
+        let modes = [BindingMode::empty(), BindingMode::VI, BindingMode::SEARCH | BindingMode::VI];
+        for mode in modes {
+            assert!(triggers(mode, command_option, "]", &Action::FocusNextWindow));
+            assert!(triggers(mode, command_option, "[", &Action::FocusPreviousWindow));
+
+            // Panes and tabs keep their own bindings on the same keys.
+            assert!(!triggers(mode, command, "]", &Action::FocusNextWindow));
+            assert!(!triggers(mode, command_shift, "]", &Action::FocusNextWindow));
+            assert!(!triggers(mode, command_option, "]", &Action::FocusNextPane));
+            assert!(!triggers(mode, command_option, "]", &Action::SelectNextTab));
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn window_focus_actions_have_no_default_bindings() {
+        let mut bindings = default_key_bindings();
+        bindings.extend(platform_key_bindings());
+
+        for action in [Action::FocusNextWindow, Action::FocusPreviousWindow] {
+            assert!(!bindings.iter().any(|binding| binding.action == action), "{action:?}");
+        }
     }
 
     #[cfg(not(target_os = "macos"))]

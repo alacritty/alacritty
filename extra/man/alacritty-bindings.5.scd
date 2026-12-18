@@ -554,6 +554,14 @@ configuration. See *alacritty*(5) for full configuration format documentation.
 :  _"Command"_
 :[
 :  _"CreateNewWindow"_
+|  _"]"_
+:  _"Command|Alt"_
+:[
+:  _"FocusNextWindow"_
+|  _"["_
+:  _"Command|Alt"_
+:[
+:  _"FocusPreviousWindow"_
 |  _"T"_
 :  _"Command"_
 :[

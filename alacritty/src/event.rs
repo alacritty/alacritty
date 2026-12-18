@@ -94,6 +94,9 @@ pub struct Processor {
     initial_window_options: Option<WindowOptions>,
     initial_window_error: Option<Box<dyn Error>>,
     windows: HashMap<WindowId, WindowContext, RandomState>,
+
+    /// Windows in the order they were created in, which is the order of cycling through them.
+    window_order: Vec<WindowId>,
     proxy: EventLoopProxy<Event>,
     gl_config: Option<GlutinConfig>,
     #[cfg(unix)]
@@ -140,6 +143,7 @@ impl Processor {
             config: Rc::new(config),
             clipboard,
             windows: Default::default(),
+            window_order: Default::default(),
             #[cfg(unix)]
             global_ipc_options: Default::default(),
             config_monitor,
@@ -163,6 +167,7 @@ impl Processor {
         )?;
 
         self.gl_config = Some(window_context.display.gl_context().config());
+        self.window_order.push(window_context.id());
         self.windows.insert(window_context.id(), window_context);
 
         Ok(())
@@ -192,6 +197,7 @@ impl Processor {
             config_overrides,
         )?;
 
+        self.window_order.push(window_context.id());
         self.windows.insert(window_context.id(), window_context);
         Ok(())
     }
@@ -213,6 +219,7 @@ impl Processor {
             Some(window_context) => window_context,
             None => return,
         };
+        self.window_order.retain(|id| *id != window_id);
 
         // Unschedule pending events.
         self.scheduler.unschedule_window(window_context.id());
@@ -489,6 +496,19 @@ impl ApplicationHandler<Event> for Processor {
             (EventType::CloseWindow, Some(window_id)) => {
                 self.remove_window(event_loop, *window_id);
             },
+            // Focus the window next to the one which requested it.
+            (EventType::FocusWindow(direction), Some(window_id)) => {
+                let target = cycle_neighbor(&self.window_order, *window_id, direction)
+                    .and_then(|window_id| self.windows.get(&window_id));
+
+                if let Some(window_context) = target {
+                    let window = &window_context.display.window;
+
+                    // A minimized window can't be focused, so it is restored first.
+                    window.set_minimized(false);
+                    window.focus_window();
+                }
+            },
             // NOTE: This event bypasses batching to minimize input latency.
             (EventType::Frame, Some(window_id)) => {
                 if let Some(window_context) = self.windows.get_mut(window_id) {
@@ -636,9 +656,34 @@ pub enum EventType {
     BlinkCursorTimeout,
     SearchNext,
     CloseWindow,
+    FocusWindow(CycleDirection),
     #[cfg(unix)]
     Shutdown,
     Frame,
+}
+
+/// Direction of cycling through the windows of the process.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum CycleDirection {
+    Next,
+    Previous,
+}
+
+/// Item next to `current` in a direction, wrapping around at both ends.
+///
+/// Returns `None` if there is no other item, or `current` is missing.
+fn cycle_neighbor<T: Copy + PartialEq>(
+    items: &[T],
+    current: T,
+    direction: CycleDirection,
+) -> Option<T> {
+    let index = items.iter().position(|item| *item == current)?;
+    let offset = match direction {
+        CycleDirection::Next => 1,
+        CycleDirection::Previous => items.len() - 1,
+    };
+
+    Some(items[(index + offset) % items.len()]).filter(|neighbor| *neighbor != current)
 }
 
 impl EventType {
@@ -1052,6 +1097,12 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         let _ = self
             .event_proxy
             .send_event(Event::new(EventType::CreateWindow(WindowOptions::default()), None));
+    }
+
+    fn focus_window(&mut self, direction: CycleDirection) {
+        let window_id = self.display.window.id();
+        let _ =
+            self.event_proxy.send_event(Event::new(EventType::FocusWindow(direction), window_id));
     }
 
     fn spawn_daemon<I, S>(&self, program: &str, args: I)
@@ -2272,6 +2323,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                 | EventType::ConfigReload(_)
                 | EventType::CreateWindow(_)
                 | EventType::CloseWindow
+                | EventType::FocusWindow(_)
                 | EventType::Frame => (),
             },
             WinitEvent::WindowEvent { event, .. } => {
@@ -2776,5 +2828,39 @@ mod tests {
         assert_eq!(mouse(799, 599).point(&size, pane, 0), Point::new(Line(11), Column(36)));
 
         assert_eq!(mouse(425, 345).point(&size, pane, 3), Point::new(Line(-2), Column(1)));
+    }
+
+    #[test]
+    fn cycling_follows_order_and_wraps_around() {
+        let windows = [7, 3, 9];
+
+        assert_eq!(cycle_neighbor(&windows, 7, CycleDirection::Next), Some(3));
+        assert_eq!(cycle_neighbor(&windows, 3, CycleDirection::Next), Some(9));
+        assert_eq!(cycle_neighbor(&windows, 9, CycleDirection::Next), Some(7));
+
+        assert_eq!(cycle_neighbor(&windows, 7, CycleDirection::Previous), Some(9));
+        assert_eq!(cycle_neighbor(&windows, 9, CycleDirection::Previous), Some(3));
+        assert_eq!(cycle_neighbor(&windows, 3, CycleDirection::Previous), Some(7));
+    }
+
+    #[test]
+    fn two_windows_toggle_in_both_directions() {
+        let windows = [1, 2];
+
+        for direction in [CycleDirection::Next, CycleDirection::Previous] {
+            assert_eq!(cycle_neighbor(&windows, 1, direction), Some(2));
+            assert_eq!(cycle_neighbor(&windows, 2, direction), Some(1));
+        }
+    }
+
+    #[test]
+    fn cycling_requires_another_window() {
+        for direction in [CycleDirection::Next, CycleDirection::Previous] {
+            assert_eq!(cycle_neighbor(&[1], 1, direction), None);
+            assert_eq!(cycle_neighbor::<u8>(&[], 1, direction), None);
+
+            // Windows which have been closed already have no neighbors.
+            assert_eq!(cycle_neighbor(&[1, 2, 3], 4, direction), None);
+        }
     }
 }

@@ -852,6 +852,14 @@ _https://docs.rs/winit/latest/winit/keyboard/enum.Key.html#variant.Dead_
 			Spawn a new instance of Alacritty.
 		*CreateNewWindow*
 			Create a new Alacritty window.
+		*FocusNextWindow*
+			Focus the next window of this Alacritty instance, or the first
+			window when the last one is focused. Windows are ordered by their
+			creation, with tabs on macOS being windows of their own. A
+			minimized window is restored. This is not supported on Wayland.
+		*FocusPreviousWindow*
+			Focus the previous window of this Alacritty instance, or the last
+			window when the first one is focused.
 		*SplitRight*
 			Split the focused pane of the current window in half, placing a new
 			pane on its right. Panes are independent terminals shown side by
