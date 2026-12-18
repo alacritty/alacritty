@@ -84,14 +84,24 @@ that.
 Alacritty supports running multiple terminal emulators from the same Alacritty
 instance. New windows can be created either by using the `CreateNewWindow`
 keybinding action, or by executing the `alacritty msg create-window` subcommand.
+The `CreateNewWindow` action is bound to <kbd>Ctrl</kbd> <kbd>Shift</kbd>
+<kbd>n</kbd> (<kbd>Command</kbd> <kbd>n</kbd> on macOS).
 
 The `FocusNextWindow` and `FocusPreviousWindow` keybinding actions switch
 between the windows of an instance, in the order the windows were created in
-and wrapping around at both ends. On macOS they are bound to <kbd>Command</kbd>
-<kbd>Option</kbd> <kbd>]</kbd> and <kbd>Command</kbd> <kbd>Option</kbd>
-<kbd>[</kbd>, while they have no default binding on other platforms. A
-minimized window is restored when it is switched to. Switching windows is not
-supported on Wayland.
+and wrapping around at both ends. They are bound to <kbd>Ctrl</kbd>
+<kbd>Alt</kbd> <kbd>]</kbd> and <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>[</kbd>
+(<kbd>Command</kbd> <kbd>Option</kbd> <kbd>]</kbd> and <kbd>Command</kbd>
+<kbd>Option</kbd> <kbd>[</kbd> on macOS). A minimized window is restored when
+it is switched to. Switching windows is not supported on Wayland, where these
+bindings have no visible effect.
+
+The default window bindings are active in every mode and aren't sent to the
+application running in the terminal. On Linux, BSD and Windows, the bindings
+for switching windows require a keyboard layout which types <kbd>]</kbd> and
+<kbd>[</kbd> without <kbd>AltGr</kbd>. With other layouts, like the German
+one, they can't be used on Windows and require <kbd>AltGr</kbd> as a fourth
+key on Linux and BSD, so the actions should be bound to different keys.
 
 ## Panes
 

@@ -412,6 +412,18 @@ configuration. See *alacritty*(5) for full configuration format documentation.
 :  _"Shift"_
 :[
 :  _"PasteSelection"_
+|  _"N"_
+:  _"Control|Shift"_
+:[
+:  _"CreateNewWindow"_
+|  _"]"_
+:  _"Control|Alt"_
+:[
+:  _"FocusNextWindow"_
+|  _"["_
+:  _"Control|Alt"_
+:[
+:  _"FocusPreviousWindow"_
 |  _"0"_
 :  _"Control"_
 :[

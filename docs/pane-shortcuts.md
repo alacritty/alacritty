@@ -14,9 +14,9 @@ description of panes.
 | Switch to the next pane | <kbd>Command</kbd> <kbd>]</kbd> | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>}</kbd> or <kbd>Ctrl</kbd> <kbd>Tab</kbd> | `FocusNextPane` |
 | Switch to the previous pane | <kbd>Command</kbd> <kbd>[</kbd> | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>{</kbd> or <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Tab</kbd> | `FocusPreviousPane` |
 | Close the focused pane | <kbd>Command</kbd> <kbd>Shift</kbd> <kbd>w</kbd> | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>w</kbd> | `ClosePane` |
-| New window | <kbd>Command</kbd> <kbd>n</kbd> | none | `CreateNewWindow` |
-| Switch to the next window | <kbd>Command</kbd> <kbd>Option</kbd> <kbd>]</kbd> | none | `FocusNextWindow` |
-| Switch to the previous window | <kbd>Command</kbd> <kbd>Option</kbd> <kbd>[</kbd> | none | `FocusPreviousWindow` |
+| New window | <kbd>Command</kbd> <kbd>n</kbd> | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>n</kbd> | `CreateNewWindow` |
+| Switch to the next window | <kbd>Command</kbd> <kbd>Option</kbd> <kbd>]</kbd> | <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>]</kbd> | `FocusNextWindow` |
+| Switch to the previous window | <kbd>Command</kbd> <kbd>Option</kbd> <kbd>[</kbd> | <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>[</kbd> | `FocusPreviousWindow` |
 | New tab | <kbd>Command</kbd> <kbd>t</kbd> | not available | `CreateNewTab` |
 
 ## Splitting
@@ -62,10 +62,10 @@ On macOS, <kbd>Command</kbd> <kbd>Shift</kbd> <kbd>]</kbd> and <kbd>Command</kbd
 ## New windows
 
 - macOS: <kbd>Command</kbd> <kbd>n</kbd>.
+- Linux, BSD and Windows: <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>n</kbd>. This
+  also works on Wayland.
 - Every platform except Windows: run `alacritty msg create-window` from a
   terminal.
-- Other platforms have no default shortcut, so bind `CreateNewWindow` yourself
-  (see below).
 
 Every window has its own panes. Closing a window closes all of its panes.
 
@@ -73,8 +73,8 @@ Every window has its own panes. Closing a window closes all of its panes.
 
 On macOS, <kbd>Command</kbd> <kbd>Option</kbd> <kbd>]</kbd> switches to the
 next window and <kbd>Command</kbd> <kbd>Option</kbd> <kbd>[</kbd> to the
-previous one. Other platforms have no default shortcut, so bind
-`FocusNextWindow` and `FocusPreviousWindow` yourself (see below).
+previous one. On Linux, BSD and Windows the keys are <kbd>Ctrl</kbd>
+<kbd>Alt</kbd> <kbd>]</kbd> and <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>[</kbd>.
 
 Windows are ordered by the time they were created, oldest first, and switching
 wraps around at both ends. Only the windows of the same Alacritty process take
@@ -83,7 +83,25 @@ command is not included. On macOS every tab counts as a window. A minimized
 window is restored when it is switched to.
 
 Switching windows does not work on Wayland, where applications are not allowed
-to take the focus.
+to take the focus. <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>]</kbd> and
+<kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>[</kbd> do nothing visible there. Alacritty
+still takes them, so the application in the terminal does not get them. To give
+them back to the application, bind them to `ReceiveChar` (see below).
+
+On Linux, BSD and Windows the two shortcuts need a keyboard layout that types
+`]` and `[` without <kbd>AltGr</kbd>, for example US or US-International. On a
+layout that types them with <kbd>AltGr</kbd>, for example German, they do not
+work on Windows. On Linux and BSD they need <kbd>AltGr</kbd> as a fourth key.
+Bind the two actions to other keys then (see below). On Windows, use the left
+<kbd>Alt</kbd> key with <kbd>Ctrl</kbd>, because the right <kbd>Alt</kbd> key
+is <kbd>AltGr</kbd> on many layouts. On Windows with a layout like
+US-International, <kbd>Ctrl</kbd> with the left <kbd>Alt</kbd> key and `[` or
+`]` no longer types `«` or `»`, but the right <kbd>Alt</kbd> key still does.
+
+On Linux, BSD and Windows the three window shortcuts cannot be used while a
+layout without Latin letters is active, for example Cyrillic or Greek, the same
+as <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>c</kbd> and <kbd>Ctrl</kbd>
+<kbd>Shift</kbd> <kbd>v</kbd>.
 
 The three levels share the same two keys on macOS:
 
@@ -93,17 +111,21 @@ The three levels share the same two keys on macOS:
 | Tabs | <kbd>Command</kbd> <kbd>Shift</kbd> <kbd>]</kbd> | <kbd>Command</kbd> <kbd>Shift</kbd> <kbd>[</kbd> |
 | Windows | <kbd>Command</kbd> <kbd>Option</kbd> <kbd>]</kbd> | <kbd>Command</kbd> <kbd>Option</kbd> <kbd>[</kbd> |
 
+Linux, BSD and Windows have two levels, because tabs do not exist there:
+
+| Switch between | Next | Previous |
+|---|---|---|
+| Panes | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>}</kbd> or <kbd>Ctrl</kbd> <kbd>Tab</kbd> | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>{</kbd> or <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Tab</kbd> |
+| Windows | <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>]</kbd> | <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>[</kbd> |
+
 ## Changing the shortcuts
 
-Add bindings to `alacritty.toml`. This gives Linux shortcuts for creating and
-switching windows and binds `CreateNewPane`, which has no default:
+Add bindings to `alacritty.toml`. A binding with the same key and modifiers as
+a default shortcut replaces the default. This example switches windows with
+other keys, for example when your keyboard layout types `[` and `]` with
+<kbd>AltGr</kbd>, and binds `CreateNewPane`, which has no default:
 
 ```toml
-[[keyboard.bindings]]
-key = "N"
-mods = "Control|Shift"
-action = "CreateNewWindow"
-
 [[keyboard.bindings]]
 key = "PageDown"
 mods = "Control|Shift"
@@ -120,9 +142,11 @@ mods = "Control|Shift"
 action = "CreateNewPane"
 ```
 
-The pane shortcuts are handled by Alacritty in every mode, so the application
-in the terminal never sees them. To pass one on to the application again, bind
-it to `ReceiveChar`:
+The pane and window shortcuts are handled by Alacritty in every mode, so the
+application in the terminal never sees them. Plain <kbd>Ctrl</kbd> <kbd>n</kbd>,
+<kbd>Ctrl</kbd> <kbd>]</kbd> and <kbd>Ctrl</kbd> <kbd>[</kbd> are not window
+shortcuts and still reach the application. To pass a shortcut on to the
+application again, bind it to `ReceiveChar`:
 
 ```toml
 [[keyboard.bindings]]
@@ -130,3 +154,6 @@ key = "Tab"
 mods = "Control"
 action = "ReceiveChar"
 ```
+
+For the two window shortcuts on Wayland, write the same binding with
+`key = "]"` and `key = "["`, both with `mods = "Control|Alt"`.

@@ -608,6 +608,9 @@ fn common_keybindings() -> Vec<KeyBinding> {
         Insert, ModifiersState::SHIFT,                           ~BindingMode::VI;                       Action::PasteSelection;
         "c",    ModifiersState::CONTROL | ModifiersState::SHIFT;                                         Action::Copy;
         "c",    ModifiersState::CONTROL | ModifiersState::SHIFT, +BindingMode::VI, ~BindingMode::SEARCH; Action::ClearSelection;
+        "n",    ModifiersState::CONTROL | ModifiersState::SHIFT;                                         Action::CreateNewWindow;
+        "]",    ModifiersState::CONTROL | ModifiersState::ALT;                                           Action::FocusNextWindow;
+        "[",    ModifiersState::CONTROL | ModifiersState::ALT;                                           Action::FocusPreviousWindow;
         "0",    ModifiersState::CONTROL;                                                                 Action::ResetFontSize;
         "=",    ModifiersState::CONTROL;                                                                 Action::IncreaseFontSize;
         "+",    ModifiersState::CONTROL;                                                                 Action::IncreaseFontSize;
@@ -1680,14 +1683,112 @@ mod tests {
         }
     }
 
+    /// Actions for managing windows.
+    const WINDOW_ACTIONS: [Action; 3] =
+        [Action::CreateNewWindow, Action::FocusNextWindow, Action::FocusPreviousWindow];
+
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn window_focus_actions_have_no_default_bindings() {
+    fn window_bindings_match_reported_keys() {
+        let control = ModifiersState::CONTROL;
+        let alt = ModifiersState::ALT;
+        let control_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let control_alt = ModifiersState::CONTROL | ModifiersState::ALT;
+
         let mut bindings = default_key_bindings();
         bindings.extend(platform_key_bindings());
 
-        for action in [Action::FocusNextWindow, Action::FocusPreviousWindow] {
-            assert!(!bindings.iter().any(|binding| binding.action == action), "{action:?}");
+        // Windows can be created and switched in all modes.
+        let modes = [BindingMode::empty(), BindingMode::VI, BindingMode::SEARCH | BindingMode::VI];
+        for mode in modes {
+            // The key is matched in lowercase, even while `Shift` is held.
+            assert!(triggers(mode, control_shift, "n", &Action::CreateNewWindow));
+            assert!(triggers(mode, control_alt, "]", &Action::FocusNextWindow));
+            assert!(triggers(mode, control_alt, "[", &Action::FocusPreviousWindow));
+            assert!(!triggers(mode, control_alt, "]", &Action::FocusPreviousWindow));
+            assert!(!triggers(mode, control_alt, "[", &Action::FocusNextWindow));
+
+            // The window bindings are the only ones on their keys.
+            let expected = [
+                (control_shift, "n", Action::CreateNewWindow),
+                (control_alt, "]", Action::FocusNextWindow),
+                (control_alt, "[", Action::FocusPreviousWindow),
+            ];
+            for (mods, key, action) in expected {
+                let key = Key::Character(key.into());
+                let key = BindingKey::Keycode { key, location: KeyLocation::Standard };
+                let triggered: Vec<_> = bindings
+                    .iter()
+                    .filter(|binding| binding.is_triggered_by(mode, mods, &key))
+                    .map(|binding| &binding.action)
+                    .collect();
+                assert_eq!(triggered, [&action]);
+            }
+
+            // With just one of the modifiers, no window action is triggered.
+            for action in &WINDOW_ACTIONS {
+                for key in ["]", "[", "n"] {
+                    assert!(!triggers(mode, control, key, action), "{key} {action:?}");
+                    assert!(!triggers(mode, alt, key, action), "{key} {action:?}");
+                }
+            }
+
+            // Panes keep their own bindings on the bracket keys.
+            assert!(triggers(mode, control_shift, "}", &Action::FocusNextPane));
+            assert!(triggers(mode, control_shift, "{", &Action::FocusPreviousPane));
+            assert!(!triggers(mode, control_shift, "}", &Action::FocusNextWindow));
+            assert!(!triggers(mode, control_shift, "{", &Action::FocusPreviousWindow));
+            assert!(!triggers(mode, control_alt, "]", &Action::FocusNextPane));
+            assert!(!triggers(mode, control_alt, "[", &Action::FocusPreviousPane));
+        }
+
+        // The search history keeps its own binding.
+        let search_next = Action::Search(SearchAction::SearchHistoryNext);
+        assert!(triggers(BindingMode::SEARCH, control, "n", &search_next));
+        assert!(!triggers(BindingMode::SEARCH, control_shift, "n", &search_next));
+    }
+
+    #[test]
+    fn default_bindings_have_one_binding_for_each_window_action() {
+        let mut bindings = default_key_bindings();
+        bindings.extend(platform_key_bindings());
+
+        for action in WINDOW_ACTIONS {
+            let count = bindings.iter().filter(|binding| binding.action == action).count();
+            assert_eq!(count, 1, "{action:?}");
+
+            // Window bindings are available in all modes.
+            let binding = bindings.iter().find(|binding| binding.action == action).unwrap();
+            assert!(binding.mode.is_empty() && binding.notmode.is_empty(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn window_bindings_do_not_collide_with_default_bindings() {
+        let mut bindings = default_key_bindings();
+        bindings.extend(platform_key_bindings());
+
+        // Hints are bound through their own configuration section.
+        let hints = Hints::default();
+        for hint in &hints.enabled {
+            if let Some(binding) = &hint.binding {
+                bindings.push(binding.key_binding(hint).clone());
+            }
+        }
+
+        let window_bindings: Vec<_> =
+            bindings.iter().filter(|binding| WINDOW_ACTIONS.contains(&binding.action)).collect();
+        assert_eq!(window_bindings.len(), WINDOW_ACTIONS.len());
+
+        for window_binding in window_bindings {
+            let colliding: Vec<_> = bindings
+                .iter()
+                .filter(|binding| binding.triggers_match(window_binding))
+                .map(|binding| &binding.action)
+                .collect();
+
+            // The only binding with the same trigger is the window binding itself.
+            assert_eq!(colliding, [&window_binding.action]);
         }
     }
 

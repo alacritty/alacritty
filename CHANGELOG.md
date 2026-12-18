@@ -29,7 +29,9 @@ Notable changes to the `alacritty_terminal` crate are documented in its
     (`Cmd+[` on macOS)
 - `ClosePane` key binding action, bound to `Ctrl+Shift+W` (`Cmd+Shift+W` on macOS)
 - `FocusNextWindow` and `FocusPreviousWindow` key binding actions to switch between the windows
-    of an Alacritty instance, bound to `Cmd+Option+]` and `Cmd+Option+[` on macOS
+    of an Alacritty instance, bound to `Ctrl+Alt+]` and `Ctrl+Alt+[` (`Cmd+Option+]` and
+    `Cmd+Option+[` on macOS)
+- Default `Ctrl+Shift+N` binding for `CreateNewWindow` on Linux/BSD/Windows
 
 ### Changed
 
@@ -37,6 +39,8 @@ Notable changes to the `alacritty_terminal` crate are documented in its
     `Ctrl+Shift+Tab` are bound to pane actions on Linux/BSD/Windows and not sent to the
     application anymore
 - `Cmd+D`, `Cmd+Shift+D`, `Cmd+[`, `Cmd+]` and `Cmd+Shift+W` are bound to pane actions on macOS
+    and not sent to the application anymore
+- `Ctrl+Shift+N`, `Ctrl+Alt+[` and `Ctrl+Alt+]` are bound to window actions on Linux/BSD/Windows
     and not sent to the application anymore
 - `Cmd+Option+[` and `Cmd+Option+]` are bound to window actions on macOS and not sent to the
     application anymore
