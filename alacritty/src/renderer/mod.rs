@@ -20,6 +20,7 @@ use crate::display::SizeInfo;
 use crate::display::color::Rgb;
 use crate::display::content::RenderableCell;
 use crate::gl;
+use crate::layout::Rect;
 use crate::renderer::rects::{RectRenderer, RenderRect};
 use crate::renderer::shader::ShaderError;
 
@@ -85,11 +86,19 @@ enum TextRendererProvider {
     Glsl3(Glsl3Renderer),
 }
 
+/// Renderer for the terminals of a window.
+///
+/// Terminals are rendered to the entire window, with the viewport and projection of the last
+/// [`Self::resize`]. Only between [`Self::begin_pane`] and [`Self::end_pane`] everything is
+/// rendered to the rectangle of a pane instead.
 #[derive(Debug)]
 pub struct Renderer {
     text_renderer: TextRendererProvider,
     rect_renderer: RectRenderer,
     robustness: bool,
+
+    /// Offset of the pane which is rendered currently.
+    offset: RenderOffset,
 }
 
 /// Wrapper around gl::GetString with error checking and reporting.
@@ -109,6 +118,52 @@ fn gl_get_string(
             error_id => Err(format!("OpenGL error {error_id} requesting {description}").into()),
         }
     }
+}
+
+/// Offset of a pane from the origin of its window.
+///
+/// This uses the window coordinates of OpenGL, which have their origin in the bottom-left corner.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct RenderOffset {
+    pub x: i32,
+    pub y: i32,
+}
+
+impl RenderOffset {
+    /// Offset of a pane's rectangle inside of a window with the supplied height.
+    pub fn new(rect: Rect, window_height: u32) -> Self {
+        let to_offset = |pixels: u32| i32::try_from(pixels).unwrap_or(i32::MAX);
+
+        // Distance between the bottom of the pane and the bottom of the window.
+        let bottom = rect.y.saturating_add(rect.height);
+        let y = window_height.saturating_sub(bottom);
+
+        Self { x: to_offset(rect.x), y: to_offset(y) }
+    }
+}
+
+/// Viewport for rendering the cells of a terminal, which excludes its padding.
+///
+/// Returns the position of the viewport followed by its width and height.
+fn cell_viewport(size: &SizeInfo, offset: RenderOffset) -> [i32; 4] {
+    [
+        offset.x.saturating_add(size.padding_x() as i32),
+        offset.y.saturating_add(size.padding_y() as i32),
+        size.width() as i32 - 2 * size.padding_x() as i32,
+        size.height() as i32 - 2 * size.padding_y() as i32,
+    ]
+}
+
+/// Viewport for rendering the rectangles of a terminal, which includes its padding.
+///
+/// Returns the position of the viewport followed by its width and height.
+fn rect_viewport(size: &SizeInfo, offset: RenderOffset) -> [i32; 4] {
+    [offset.x, offset.y, size.width() as i32, size.height() as i32]
+}
+
+/// Check if a viewport has room for rendering anything.
+fn is_drawable([_, _, width, height]: [i32; 4]) -> bool {
+    width > 0 && height > 0
 }
 
 impl Renderer {
@@ -171,7 +226,7 @@ impl Renderer {
             }
         }
 
-        Ok(Self { text_renderer, rect_renderer, robustness })
+        Ok(Self { text_renderer, rect_renderer, robustness, offset: Default::default() })
     }
 
     pub fn draw_cells<I: Iterator<Item = RenderableCell>>(
@@ -248,11 +303,12 @@ impl Renderer {
         // Prepare rect rendering state.
         unsafe {
             // Remove padding from viewport.
-            gl::Viewport(0, 0, size_info.width() as i32, size_info.height() as i32);
+            let [x, y, width, height] = rect_viewport(size_info, self.offset);
+            gl::Viewport(x, y, width, height);
             gl::BlendFuncSeparate(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA, gl::SRC_ALPHA, gl::ONE);
         }
 
-        self.rect_renderer.draw(size_info, metrics, rects);
+        self.rect_renderer.draw(size_info, metrics, rects, self.offset);
 
         // Activate regular state again.
         unsafe {
@@ -264,7 +320,18 @@ impl Renderer {
         }
     }
 
+    /// Fill the entire window with `color` and `alpha`, even if a pane was rendered last.
+    pub fn clear_window(&self, color: Rgb, alpha: f32) {
+        unsafe {
+            gl::Disable(gl::SCISSOR_TEST);
+        }
+
+        self.clear(color, alpha);
+    }
+
     /// Fill the window with `color` and `alpha`.
+    ///
+    /// While a pane is rendered, only the rectangle of the pane is filled.
     pub fn clear(&self, color: Rgb, alpha: f32) {
         unsafe {
             gl::ClearColor(
@@ -329,13 +396,9 @@ impl Renderer {
     /// Set the viewport for cell rendering.
     #[inline]
     pub fn set_viewport(&self, size: &SizeInfo) {
+        let [x, y, width, height] = cell_viewport(size, self.offset);
         unsafe {
-            gl::Viewport(
-                size.padding_x() as i32,
-                size.padding_y() as i32,
-                size.width() as i32 - 2 * size.padding_x() as i32,
-                size.height() as i32 - 2 * size.padding_y() as i32,
-            );
+            gl::Viewport(x, y, width, height);
         }
     }
 
@@ -346,6 +409,43 @@ impl Renderer {
             TextRendererProvider::Gles2(renderer) => renderer.resize(size_info),
             TextRendererProvider::Glsl3(renderer) => renderer.resize(size_info),
         }
+    }
+
+    /// Start rendering a pane which doesn't fill its entire window.
+    ///
+    /// Until [`Self::end_pane`] is called, everything is rendered to `rect` and nothing outside
+    /// of it is changed. The size of the pane's terminal must be the one of the rectangle.
+    ///
+    /// Returns `false` if the pane has no room for its content, in which case nothing but
+    /// [`Self::clear`] may be used to render it.
+    #[must_use]
+    pub fn begin_pane(&mut self, rect: Rect, size_info: &SizeInfo, window_height: u32) -> bool {
+        self.offset = RenderOffset::new(rect, window_height);
+
+        unsafe {
+            let [x, y, width, height] = rect_viewport(size_info, self.offset);
+            gl::Enable(gl::SCISSOR_TEST);
+            gl::Scissor(x, y, width, height);
+        }
+
+        // Without any cells, there is neither a valid viewport nor a projection.
+        let drawable = is_drawable(cell_viewport(size_info, self.offset));
+        if drawable {
+            self.resize(size_info);
+        }
+
+        drawable
+    }
+
+    /// Stop rendering a pane, which restores the viewport and projection of the window.
+    pub fn end_pane(&mut self, window_size: &SizeInfo) {
+        self.offset = RenderOffset::default();
+
+        unsafe {
+            gl::Disable(gl::SCISSOR_TEST);
+        }
+
+        self.resize(window_size);
     }
 }
 
@@ -397,4 +497,99 @@ extern "system" fn gl_debug_log(
 ) {
     let msg = unsafe { CStr::from_ptr(msg).to_string_lossy() };
     debug!("[gl_render] {msg}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Terminal with cells of 9 by 18 pixels and a padding of 5 by 3 pixels.
+    fn size_info(width: f32, height: f32) -> SizeInfo {
+        SizeInfo::new(width, height, 9., 18., 5., 3., false)
+    }
+
+    #[test]
+    fn pane_filling_window_has_no_offset() {
+        let offset = RenderOffset::new(Rect::new(0, 0, 800, 600), 600);
+        assert_eq!(offset, RenderOffset::default());
+        assert_eq!(offset, RenderOffset { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn offset_is_measured_from_bottom_of_window() {
+        // Panes at the top of a window with 800 by 600 pixels.
+        assert_eq!(
+            RenderOffset::new(Rect::new(0, 0, 400, 300), 600),
+            RenderOffset { x: 0, y: 300 }
+        );
+        assert_eq!(
+            RenderOffset::new(Rect::new(400, 0, 400, 300), 600),
+            RenderOffset { x: 400, y: 300 }
+        );
+
+        // Panes at the bottom of the window.
+        assert_eq!(
+            RenderOffset::new(Rect::new(0, 300, 400, 300), 600),
+            RenderOffset { x: 0, y: 0 }
+        );
+        assert_eq!(
+            RenderOffset::new(Rect::new(400, 300, 400, 300), 600),
+            RenderOffset { x: 400, y: 0 }
+        );
+
+        // Pane with a frame around it.
+        assert_eq!(
+            RenderOffset::new(Rect::new(2, 202, 396, 96), 600),
+            RenderOffset { x: 2, y: 302 }
+        );
+    }
+
+    #[test]
+    fn offset_of_pane_outside_of_window_never_overflows() {
+        let offset = RenderOffset::new(Rect::new(u32::MAX, 0, 10, 10), u32::MAX);
+        assert_eq!(offset, RenderOffset { x: i32::MAX, y: i32::MAX });
+
+        // A pane reaching beyond the bottom of its window is never moved below it.
+        let offset = RenderOffset::new(Rect::new(0, 500, 10, 200), 600);
+        assert_eq!(offset, RenderOffset { x: 0, y: 0 });
+
+        let offset = RenderOffset::new(Rect::new(0, u32::MAX, 10, u32::MAX), 600);
+        assert_eq!(offset, RenderOffset { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn viewports_of_pane_filling_window_are_unchanged() {
+        let size = size_info(800., 600.);
+        let offset = RenderOffset::default();
+
+        // These are the viewports of a window without panes.
+        assert_eq!(cell_viewport(&size, offset), [5, 3, 790, 594]);
+        assert_eq!(rect_viewport(&size, offset), [0, 0, 800, 600]);
+    }
+
+    #[test]
+    fn viewports_follow_offset_of_pane() {
+        let size = size_info(400., 300.);
+        let offset = RenderOffset { x: 400, y: 300 };
+
+        assert_eq!(cell_viewport(&size, offset), [405, 303, 390, 294]);
+        assert_eq!(rect_viewport(&size, offset), [400, 300, 400, 300]);
+    }
+
+    #[test]
+    fn viewport_is_only_drawable_with_room_for_content() {
+        let offset = RenderOffset { x: 400, y: 300 };
+
+        assert!(is_drawable(cell_viewport(&size_info(400., 300.), offset)));
+        assert!(is_drawable(cell_viewport(&size_info(11., 7.), offset)));
+
+        // The padding takes up the entire pane.
+        assert!(!is_drawable(cell_viewport(&size_info(10., 300.), offset)));
+        assert!(!is_drawable(cell_viewport(&size_info(400., 6.), offset)));
+
+        // The pane is smaller than its padding.
+        assert!(!is_drawable(cell_viewport(&size_info(1., 1.), offset)));
+        assert!(!is_drawable(cell_viewport(&size_info(4., 300.), offset)));
+        assert!(!is_drawable(cell_viewport(&size_info(400., 2.), offset)));
+    }
 }

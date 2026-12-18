@@ -13,7 +13,7 @@ use glutin::display::GetGlDisplay;
 use glutin::platform::x11::X11GlConfigExt;
 use log::error;
 use serde_json as json;
-use winit::event::{ElementState, Event as WinitEvent, Modifiers, WindowEvent};
+use winit::event::{Event as WinitEvent, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::raw_window_handle::HasDisplayHandle;
 use winit::window::WindowId;
@@ -25,21 +25,21 @@ use alacritty_terminal::index::Direction;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Term, TermMode};
 
-use crate::batch::{self, Batch, BatchHandler};
+use crate::batch;
 use crate::cli::{ParsedOptions, WindowOptions};
 use crate::clipboard::Clipboard;
 use crate::config::UiConfig;
-use crate::display::Display;
 use crate::display::window::{ImeInhibitor, Window};
-use crate::event::{
-    self, ActionContext, ClickState, Event, EventProxy, Mouse, SearchState, TouchPurpose,
-};
+use crate::display::{Display, PaneView, new_pane_size_info, pane_is_drawn, pane_size_info};
+use crate::event::{self, ActionContext, Event, EventProxy, Mouse, SearchState, TouchPurpose};
 use crate::input::ActionContext as _;
+use crate::layout::{Geometry, Layout, MinSize, Rect};
 #[cfg(unix)]
 use crate::logging::LOG_TARGET_IPC_CONFIG;
-use crate::message_bar::MessageBuffer;
-use crate::pane::{Pane, PaneId, PaneOp, Panes, Removal, pane_is_focused};
-use crate::scheduler::Scheduler;
+use crate::message_bar::{Message, MessageBuffer};
+use crate::pane::{Pane, PaneId, PaneOp, Panes, pane_is_focused, pane_message};
+use crate::pane_host::{self, HandleEvent, PaneHost};
+use crate::scheduler::{Scheduler, TimerId, Topic};
 use crate::{input, renderer};
 
 /// Input processor for the terminal of a pane.
@@ -50,6 +50,9 @@ pub struct WindowContext {
     // NOTE: The panes must be the first field, so dropping the window still requests the shutdown
     // of its PTYs before the display is destroyed.
     panes: Panes<Pane>,
+
+    /// Arrangement of the panes, which always contains exactly the panes of the window.
+    layout: Layout,
     pane_ops: Vec<PaneOp>,
     focused: bool,
     pub message_buffer: MessageBuffer,
@@ -174,17 +177,24 @@ impl WindowContext {
 
         let preserve_title = options.window_identity.title.is_some();
 
-        // Create the terminal of the window's initial pane.
-        let pane = Pane::new(&config, &pty_config, &display.size_info, display.window.id(), proxy)?;
+        let message_buffer = MessageBuffer::default();
+
+        // Create the terminal of the window's initial pane, which fills the entire window.
+        let pane_id = PaneId::next();
+        let rect = display.pane_area();
+        let size_info = pane_size_info(rect, &display.grid_metrics(), None, false);
+        let window_id = display.window.id();
+        let pane = Pane::new(pane_id, &config, &pty_config, rect, &size_info, window_id, proxy)?;
 
         // Create context for the Alacritty window.
         Ok(WindowContext {
             preserve_title,
-            panes: Panes::from_pane(pane),
+            panes: Panes::new(pane_id, pane),
+            layout: Layout::new(pane_id),
+            message_buffer,
             display,
             config,
             prev_bell_cmd: Default::default(),
-            message_buffer: Default::default(),
             window_config: Default::default(),
             event_queue: Default::default(),
             pane_ops: Default::default(),
@@ -205,7 +215,8 @@ impl WindowContext {
         self.config = self.window_config.override_config_rc(self.config.clone());
 
         self.display.update_config(&self.config);
-        for (_, pane) in self.panes.iter() {
+        for (_, pane) in self.panes.iter_mut() {
+            pane.view.update_config(&self.config);
             pane.terminal.lock().set_options(self.config.term_options());
         }
 
@@ -321,8 +332,14 @@ impl WindowContext {
         // Force the display to process any pending display update.
         self.display.process_renderer_update();
 
-        // Request immediate re-draw if visual bell animation is not finished yet.
-        if !self.display.visual_bell.completed() {
+        // Check the visual bell of every pane, since this also finishes their animations.
+        let mut bell_completed = true;
+        for (_, pane) in self.panes.iter_mut() {
+            bell_completed &= pane.view.visual_bell.completed();
+        }
+
+        // Request immediate re-draw if the visual bell animation of any pane is not finished yet.
+        if !bell_completed {
             // We can get an OS redraw which bypasses alacritty's frame throttling, thus
             // marking the window as dirty when we don't have frame yet.
             if self.display.window.has_frame {
@@ -332,19 +349,50 @@ impl WindowContext {
             }
         }
 
-        // Ensure the terminal has the size of the display, which is assumed while drawing.
-        let pane = self.panes.active_mut();
-        pane.resize(&self.display.size_info);
-
         // Redraw the window.
-        let terminal = pane.terminal.lock();
-        self.display.draw(
-            terminal,
-            scheduler,
-            &self.message_buffer,
-            &self.config,
-            &mut pane.search_state,
-        );
+        let is_split = self.layout.is_split();
+        self.display.begin_frame(&self.config, is_split);
+
+        // Draw the panes one after another, so only the terminal of a single pane is locked at
+        // any time and none of them while drawing.
+        let active_id = self.panes.active_id();
+        for (pane_id, tile) in self.layout.tiles(self.display.pane_area()) {
+            let pane = match self.panes.get_mut(pane_id) {
+                Some(pane) => pane,
+                None => continue,
+            };
+            let Pane { terminal, view, search_state, notifier, .. } = pane;
+            let is_active = pane_id == active_id;
+
+            // Skip panes without any pixel of their own, which would be drawn over other panes.
+            // They stay damaged, so nothing of this frame is reused once they are drawn.
+            if !pane_is_drawn(is_split, tile) {
+                view.mark_undrawn();
+                continue;
+            }
+
+            let frame = {
+                let mut terminal = terminal.lock();
+
+                // Ensure the terminal has the size of its pane, which is assumed while drawing.
+                view.sync_size(&mut terminal, notifier);
+
+                // Release the terminal as early as possible to free its lock.
+                let config = &self.config;
+                self.display.collect_pane(&mut terminal, view, search_state, config, is_active)
+            };
+
+            let message = pane_message(&self.message_buffer, is_active);
+            self.display.draw_pane(frame, view, search_state, message, &self.config, is_active);
+        }
+
+        // Show which pane has the focus.
+        if is_split {
+            self.display.draw_pane_frames(&self.layout, active_id, &self.config);
+        }
+
+        let mut views: Vec<_> = self.panes.iter_mut().map(|(_, pane)| &mut pane.view).collect();
+        self.display.end_frame(scheduler, &mut views);
     }
 
     /// Process events for this terminal window.
@@ -396,16 +444,26 @@ impl WindowContext {
         scheduler: &mut Scheduler,
         request_redraw: bool,
     ) {
-        let old_focused = self.focused;
+        let mut handler = self.event_handler(
+            #[cfg(target_os = "macos")]
+            event_loop,
+            event_proxy,
+            clipboard,
+            scheduler,
+        );
+        handler.process_events(request_redraw);
+    }
 
-        // Handle the events in the order they were received, batching successive events for the
-        // same pane to ensure only the terminal of that one pane is locked at any time.
-        //
-        // The last batch is always the one of the active pane, even if it is empty, since its
-        // terminal has to stay locked for updating the display.
-        let events = mem::take(&mut self.event_queue);
-        let mut handler = EventHandler {
-            old_is_searching: self.panes.active().search_state.history_index.is_some(),
+    /// Borrow the window with the state required for handling its events.
+    fn event_handler<'a>(
+        &'a mut self,
+        #[cfg(target_os = "macos")] event_loop: &'a ActiveEventLoop,
+        event_proxy: &'a EventLoopProxy<Event>,
+        clipboard: &'a mut Clipboard,
+        scheduler: &'a mut Scheduler,
+    ) -> EventHandler<'a> {
+        EventHandler {
+            old_is_searching: false,
             display_updated: false,
             window: self,
             #[cfg(target_os = "macos")]
@@ -413,22 +471,6 @@ impl WindowContext {
             event_proxy,
             clipboard,
             scheduler,
-        };
-        batch::handle_batches(&mut handler, events);
-        let display_updated = handler.display_updated;
-
-        // Apply the new size to the panes which aren't visible, since all panes share the display.
-        if display_updated {
-            self.sync_pane_sizes();
-        }
-
-        // Ensure a focus change of the window never leaves any other pane focused.
-        if self.focused != old_focused {
-            self.sync_focus();
-        }
-
-        if self.dirty && self.display.window.has_frame && !self.occluded && request_redraw {
-            self.display.window.request_redraw();
         }
     }
 
@@ -437,9 +479,9 @@ impl WindowContext {
         self.display.window.id()
     }
 
-    /// Check if the pane with the supplied ID is the one displayed by this window.
-    pub fn is_active_pane(&self, pane_id: PaneId) -> bool {
-        self.panes.is_active(pane_id)
+    /// Check if the pane with the supplied ID is displayed by this window.
+    pub fn has_pane(&self, pane_id: PaneId) -> bool {
+        self.panes.contains(pane_id)
     }
 
     /// Remember that the shell of a pane has exited.
@@ -466,49 +508,14 @@ impl WindowContext {
     ) -> bool {
         self.mark_pane_exited(pane_id);
 
-        // Don't remove the pane when its terminal exits if user asked to hold the window.
-        if self.display.window.hold {
-            return false;
-        }
-
-        // Handle all input received by the active pane before it is replaced, to ensure another
-        // pane never receives input which wasn't meant for it.
-        if self.panes.is_active(pane_id) && self.panes.len() > 1 {
-            self.handle_event(
-                #[cfg(target_os = "macos")]
-                event_loop,
-                event_proxy,
-                clipboard,
-                scheduler,
-                WinitEvent::AboutToWait,
-            );
-        }
-
-        let mut handler = EventHandler {
-            old_is_searching: false,
-            display_updated: false,
-            window: self,
+        let mut handler = self.event_handler(
             #[cfg(target_os = "macos")]
             event_loop,
             event_proxy,
             clipboard,
             scheduler,
-        };
-        let removal = handler.remove_pane(pane_id);
-
-        // Update the display, since a different pane might be active now.
-        if let Removal::Removed(()) = removal {
-            self.process_events(
-                #[cfg(target_os = "macos")]
-                event_loop,
-                event_proxy,
-                clipboard,
-                scheduler,
-                true,
-            );
-        }
-
-        removal.closes_window()
+        );
+        pane_host::pane_exited(&mut handler, pane_id)
     }
 
     /// Update the focus of all terminals, ensuring only the active pane can be focused.
@@ -519,11 +526,76 @@ impl WindowContext {
         }
     }
 
-    /// Resize all terminals to the size of the display.
-    fn sync_pane_sizes(&mut self) {
-        for (_, pane) in self.panes.iter_mut() {
-            pane.resize(&self.display.size_info);
+    /// Move and resize all panes after a change to the window, its layout or its active pane.
+    ///
+    /// Every pane gets the rectangle the layout assigns to it. This locks the terminals of all
+    /// panes one after another, so it must not be called while one of them is locked.
+    ///
+    /// Returns the panes with a different size.
+    fn update_pane_views(&mut self) -> Vec<PaneId> {
+        self.update_pane_views_for(self.panes.active_id())
+    }
+
+    /// Move and resize all panes, with the supplied pane showing the window's message bar.
+    ///
+    /// This is the active pane, unless a different pane is about to become the active one.
+    ///
+    /// Returns the panes with a different size.
+    fn update_pane_views_for(&mut self, message_pane: PaneId) -> Vec<PaneId> {
+        let metrics = self.display.grid_metrics();
+
+        let mut resized = Vec::new();
+        for (pane_id, rect) in self.display.pane_rects(&self.layout) {
+            let pane = match self.panes.get_mut(pane_id) {
+                Some(pane) => pane,
+                None => continue,
+            };
+
+            // Redraw panes which have only been moved.
+            self.dirty |= pane.view.rect() != rect;
+
+            let message = pane_message(&self.message_buffer, pane_id == message_pane);
+            if pane.update_view(rect, &metrics, message) {
+                resized.push(pane_id);
+            }
         }
+
+        if !resized.is_empty() {
+            self.display.queue_renderer_resize();
+            self.dirty = true;
+        }
+
+        resized
+    }
+
+    /// Move and resize all panes after a change to the layout.
+    ///
+    /// All state referring to the cells of a resized terminal is cleared, since none of them
+    /// is at the same position anymore.
+    ///
+    /// The supplied pane is the one which is active once the change to the layout is complete,
+    /// so the message bar is moved to it right away.
+    fn update_layout(&mut self, scheduler: &mut Scheduler, message_pane: PaneId) {
+        let window_id = self.display.window.id();
+        let active_id = self.panes.active_id();
+
+        for pane_id in self.update_pane_views_for(message_pane) {
+            if let Some(pane) = self.panes.get_mut(pane_id) {
+                pane.view.vi_highlighted_hint = None;
+            }
+
+            if pane_id == active_id {
+                self.display.clear_hints();
+                self.mouse.reset_grid_state();
+
+                let timer_id = TimerId::for_pane(Topic::SelectionScrolling, window_id, pane_id);
+                scheduler.unschedule(timer_id);
+            }
+        }
+
+        // Nothing of the previous frame can be reused once the panes have moved.
+        self.display.damage_all_panes();
+        self.dirty = true;
     }
 
     /// Write the ref test results to the disk.
@@ -535,7 +607,7 @@ impl WindowContext {
 
         let serialized_grid = json::to_string(&grid).expect("serialize grid");
 
-        let size_info = &self.display.size_info;
+        let size_info = self.panes.active().view.size_info();
         let size = TermSize::new(size_info.columns(), size_info.screen_lines());
         let serialized_size = json::to_string(&size).expect("serialize size");
 
@@ -564,20 +636,27 @@ impl WindowContext {
         // Process DisplayUpdate events.
         let display_updated = ctx.display.pending_update.dirty;
         if display_updated {
+            // The pane's rectangle depends on the size of the window, which is updated first.
+            let (layout, pane_id) = (ctx.layout, ctx.pane_id);
+            let pane_rect = |display: &Display| display.pane_rect(layout, pane_id);
+
             Self::submit_display_update(
                 ctx.terminal,
                 ctx.display,
+                ctx.view,
                 ctx.notifier,
-                ctx.message_buffer,
+                pane_message(ctx.message_buffer, ctx.is_active_pane),
                 ctx.search_state,
                 old_is_searching,
                 ctx.config,
+                pane_rect,
             );
             *ctx.dirty = true;
         }
 
         if *ctx.dirty || ctx.mouse.hint_highlight_dirty {
             *ctx.dirty |= ctx.display.update_highlighted_hints(
+                ctx.view,
                 ctx.terminal,
                 ctx.config,
                 ctx.mouse,
@@ -589,15 +668,22 @@ impl WindowContext {
         display_updated
     }
 
-    /// Submit the pending changes to the `Display`.
+    /// Submit the pending changes to the `Display` and the active pane.
+    ///
+    /// The message is the one shown by the pane and `pane_rect` looks up the rectangle the
+    /// layout assigns to it. All other panes have to be updated once the terminal of the active
+    /// pane is unlocked.
+    #[allow(clippy::too_many_arguments)]
     fn submit_display_update(
         terminal: &mut Term<EventProxy>,
         display: &mut Display,
+        view: &mut PaneView,
         notifier: &mut Notifier,
-        message_buffer: &MessageBuffer,
+        message: Option<&Message>,
         search_state: &mut SearchState,
         old_is_searching: bool,
         config: &UiConfig,
+        pane_rect: impl Fn(&Display) -> Option<Rect>,
     ) {
         // Compute cursor positions before resize.
         let num_lines = terminal.screen_lines();
@@ -608,7 +694,13 @@ impl WindowContext {
             search_state.direction == Direction::Left
         };
 
-        display.handle_update(terminal, notifier, message_buffer, search_state, config);
+        display.handle_update(config);
+
+        let rect = pane_rect(display).unwrap_or_else(|| view.rect());
+        let metrics = display.grid_metrics();
+        if view.update(terminal, notifier, rect, &metrics, message, search_state) {
+            display.queue_renderer_resize();
+        }
 
         let new_is_searching = search_state.history_index.is_some();
         if !old_is_searching && new_is_searching {
@@ -662,11 +754,13 @@ impl EventHandler<'_> {
             message_buffer: &mut window.message_buffer,
             inline_search_state: &mut pane.inline_search_state,
             search_state: &mut pane.search_state,
+            layout: &window.layout,
             window_focused: &mut window.focused,
             modifiers: &mut window.modifiers,
             pane_ops: &mut window.pane_ops,
             notifier: &mut pane.notifier,
             display: &mut window.display,
+            view: &mut pane.view,
             title: &mut pane.title,
             mouse: &mut window.mouse,
             touch: &mut window.touch,
@@ -674,11 +768,7 @@ impl EventHandler<'_> {
             occluded: &mut window.occluded,
             terminal: &mut terminal,
             #[cfg(not(windows))]
-            master_fd: pane.master_fd,
-            #[cfg(not(windows))]
-            shell_pid: pane.shell_pid,
-            #[cfg(not(windows))]
-            child_exited: pane.child_exited,
+            child: &pane.child,
             preserve_title: window.preserve_title,
             config: &window.config,
             event_proxy: self.event_proxy,
@@ -692,41 +782,122 @@ impl EventHandler<'_> {
         Some(f(&mut processor))
     }
 
-    /// Apply the pane operations requested while handling events.
-    ///
-    /// No terminal may be locked while calling this.
-    fn apply_pane_ops(&mut self) {
-        for pane_op in mem::take(&mut self.window.pane_ops) {
-            match pane_op {
-                PaneOp::Create => self.create_pane(),
-                PaneOp::FocusNext => {
-                    if let Some(pane_id) = self.window.panes.next_pane() {
-                        self.activate_pane(pane_id);
-                    }
-                },
-                PaneOp::FocusPrevious => {
-                    if let Some(pane_id) = self.window.panes.previous_pane() {
-                        self.activate_pane(pane_id);
-                    }
-                },
-                PaneOp::Close(pane_id) => {
-                    // Closing the last pane closes its window.
-                    if self.remove_pane(pane_id).closes_window() {
-                        event::close_window(&mut self.window.display.window, self.event_proxy);
-                    }
-                },
-            }
+    /// Process all pending events and update the display.
+    fn process_events(&mut self, request_redraw: bool) {
+        let old_focused = self.window.focused;
+
+        self.old_is_searching = self.window.panes.active().search_state.history_index.is_some();
+        self.display_updated = false;
+
+        // Handle the events in the order they were received, batching successive events for the
+        // same pane to ensure only the terminal of that one pane is locked at any time.
+        //
+        // The last batch is always the one of the active pane, even if it is empty, since its
+        // terminal has to stay locked for updating the display.
+        let events = mem::take(&mut self.window.event_queue);
+        batch::handle_batches(self, events);
+
+        let window = &mut *self.window;
+
+        // Apply the changes of the window to all other panes.
+        if self.display_updated {
+            window.update_pane_views();
+        }
+
+        // Ensure a focus change of the window never leaves any other pane focused.
+        if window.focused != old_focused {
+            window.sync_focus();
+        }
+
+        if window.dirty && window.display.window.has_frame && !window.occluded && request_redraw {
+            window.display.window.request_redraw();
+        }
+    }
+}
+
+impl PaneHost for EventHandler<'_> {
+    type Event = WinitEvent<Event>;
+
+    fn active_pane(&self) -> PaneId {
+        self.window.panes.active_id()
+    }
+
+    fn has_pane(&self, pane_id: PaneId) -> bool {
+        self.window.panes.contains(pane_id)
+    }
+
+    fn pane_count(&self) -> usize {
+        self.window.panes.len()
+    }
+
+    fn layout(&self) -> &Layout {
+        &self.window.layout
+    }
+
+    fn layout_mut(&mut self) -> &mut Layout {
+        &mut self.window.layout
+    }
+
+    fn geometry(&self) -> Geometry {
+        let display = &self.window.display;
+        let metrics = display.grid_metrics();
+
+        Geometry {
+            area: display.pane_area(),
+            frame: display.pane_frame(),
+            min_size: MinSize::new(
+                metrics.cell_width,
+                metrics.cell_height,
+                metrics.padding_x,
+                metrics.padding_y,
+            ),
         }
     }
 
-    /// Create a new pane running the user's shell and make it the active one.
-    fn create_pane(&mut self) {
-        let window = &mut *self.window;
+    fn hold(&self) -> bool {
+        self.window.display.window.hold
+    }
 
-        // Ref tests only record the terminal of a single pane.
-        if window.config.debug.ref_test {
-            return;
+    fn ref_test(&self) -> bool {
+        self.window.config.debug.ref_test
+    }
+
+    fn handle_events(
+        &mut self,
+        pane_id: PaneId,
+        handle: &mut dyn FnMut(&mut HandleEvent<'_, WinitEvent<Event>>) -> bool,
+    ) {
+        let old_is_searching = self.old_is_searching;
+
+        let display_updated = self.with_pane(pane_id, |processor| {
+            let update_display = handle(&mut |event| {
+                processor.handle_event(event);
+                !processor.ctx.pane_ops.is_empty()
+            });
+
+            update_display && WindowContext::update_display(&mut processor.ctx, old_is_searching)
+        });
+
+        self.display_updated |= display_updated.unwrap_or(false);
+    }
+
+    fn take_pane_ops(&mut self) -> Vec<PaneOp> {
+        mem::take(&mut self.window.pane_ops)
+    }
+
+    fn flush_events(&mut self) {
+        if !self.window.event_queue.is_empty() {
+            self.process_events(true);
         }
+    }
+
+    fn update_display(&mut self) {
+        self.process_events(true);
+    }
+
+    /// Create a new pane running the user's shell.
+    fn spawn_pane(&mut self, pane_id: PaneId) -> bool {
+        let window = &mut *self.window;
 
         // Always use the configured shell, since the window's command is only meant to run once.
         let mut pty_config = window.config.pty_config();
@@ -734,79 +905,75 @@ impl EventHandler<'_> {
 
         // Start the shell in the working directory of the active pane.
         #[cfg(not(windows))]
-        if let Some(working_directory) = window.panes.active().working_directory() {
+        if let Some(working_directory) = window.panes.active().child.working_directory() {
             if working_directory.is_dir() {
                 pty_config.working_directory = Some(working_directory);
             }
         }
 
+        // Start the shell with the size the layout has assigned to its pane.
+        let rect = match window.display.pane_rect(&window.layout, pane_id) {
+            Some(rect) => rect,
+            None => return false,
+        };
+
+        // The pane is the active one once it was created, so it shows the message bar.
+        let metrics = window.display.grid_metrics();
+        let size_info = new_pane_size_info(rect, &metrics, window.message_buffer.message());
+
         let pane = Pane::new(
+            pane_id,
             &window.config,
             &pty_config,
-            &window.display.size_info,
+            rect,
+            &size_info,
             window.display.window.id(),
             self.event_proxy.clone(),
         );
 
         match pane {
             Ok(pane) => {
-                let pane_id = window.panes.add(pane);
-                self.activate_pane(pane_id);
+                window.panes.insert(pane_id, pane);
+                true
             },
-            Err(err) => error!("Could not create pane: {err:?}"),
+            Err(err) => {
+                error!("Could not create pane: {err:?}");
+                false
+            },
         }
     }
 
-    /// Remove a pane from the window, shutting down its PTY.
-    ///
-    /// The last remaining pane is never removed, since the entire window must be closed instead.
-    /// Panes which have been closed already are ignored.
-    #[must_use]
-    fn remove_pane(&mut self, pane_id: PaneId) -> Removal<()> {
-        // Switch to the pane taking over before the active pane is gone.
-        if self.window.panes.is_active(pane_id) {
-            if let Some(successor) = self.window.panes.successor() {
-                self.activate_pane(successor);
-            }
-        }
+    fn update_panes(&mut self, next_active: PaneId) {
+        self.window.update_layout(self.scheduler, next_active);
 
-        match self.window.panes.remove(pane_id) {
-            Removal::Removed(pane) => {
-                // Unschedule pending events of the pane.
-                self.scheduler.unschedule_pane(pane_id);
-
-                // Shutdown the PTY of the pane.
-                drop(pane);
-
-                Removal::Removed(())
-            },
-            Removal::LastPane => Removal::LastPane,
-            Removal::Missing => Removal::Missing,
-        }
+        // The pointer is above different cells of the active pane without having moved. This
+        // is the only update of the mouse for a pane which fills its window again, since the
+        // mouse of a window which isn't split only follows the motion of the pointer.
+        let active_id = self.window.panes.active_id();
+        self.with_pane(active_id, |processor| processor.sync_pointer());
     }
 
-    /// Change the active pane.
-    ///
-    /// This is the only place where the active pane of a window is changed, since the window and
-    /// its display hold state which is only valid for the terminal of the active pane.
-    ///
-    /// No terminal may be locked while calling this.
-    fn activate_pane(&mut self, pane_id: PaneId) {
-        let old_pane_id = self.window.panes.active_id();
-        if pane_id == old_pane_id || !self.window.panes.contains(pane_id) {
+    fn release_mouse_buttons(&mut self, pane_id: PaneId, copy_selection: bool) {
+        // The mouse of the window always belongs to its active pane.
+        if !self.window.panes.is_active(pane_id) {
             return;
         }
 
-        let window_focused = self.window.focused;
+        self.with_pane(pane_id, |processor| processor.release_mouse_buttons(copy_selection));
+    }
 
-        // Leave the old pane.
-        self.with_pane(old_pane_id, |processor| {
-            // The search bar is shared by all panes, so searches never stay active in background.
-            //
-            // The pane isn't necessarily left by the user, so the focused match is not selected.
+    fn abort_search(&mut self, pane_id: PaneId) {
+        self.with_pane(pane_id, |processor| {
             if processor.ctx.search_active() {
                 processor.ctx.abort_search();
             }
+        });
+    }
+
+    fn leave_pane(&mut self, pane_id: PaneId) {
+        let window_focused = self.window.focused;
+
+        self.with_pane(pane_id, |processor| {
             processor.ctx.inline_search_state.char_pending = false;
 
             if window_focused {
@@ -814,23 +981,32 @@ impl EventHandler<'_> {
             }
         });
 
-        // Stop cursor blinking, delayed search and selection scrolling of the old pane.
-        self.scheduler.unschedule_pane(old_pane_id);
+        // Stop cursor blinking, delayed search and selection scrolling of the pane.
+        self.scheduler.unschedule_pane(pane_id);
 
+        // Show the cursor of the pane and nothing which requires the focus.
+        if let Some(pane) = self.window.panes.get_mut(pane_id) {
+            pane.view.reset();
+        }
+    }
+
+    fn enter_pane(&mut self, pane_id: PaneId) {
         let window = &mut *self.window;
-        window.panes.set_active(pane_id);
+        let window_focused = window.focused;
+
+        if !window.panes.set_active(pane_id) {
+            return;
+        }
         window.sync_focus();
 
         // Reset all state which is only valid for the terminal of the old pane.
         window.display.reset_terminal_state();
-        window.mouse.left_button_state = ElementState::Released;
-        window.mouse.middle_button_state = ElementState::Released;
-        window.mouse.right_button_state = ElementState::Released;
-        window.mouse.click_state = ClickState::None;
-        window.mouse.hint_highlight_dirty = true;
+        window.panes.active_mut().view.reset();
+        window.mouse.reset_grid_state();
+        window.touch.invalidate(None);
 
-        // Ensure the new pane has the size of the display, which is shared by all panes.
-        window.panes.active_mut().resize(&window.display.size_info);
+        // Move the message bar to the new pane.
+        window.update_pane_views();
 
         // Show the title of the new pane.
         if !window.preserve_title && window.config.window.dynamic_title {
@@ -841,7 +1017,6 @@ impl EventHandler<'_> {
             window.display.window.set_title(title);
         }
 
-        // Enter the new pane.
         self.with_pane(pane_id, |processor| {
             if window_focused {
                 processor.on_focus_change(true);
@@ -852,7 +1027,9 @@ impl EventHandler<'_> {
             processor.ctx.display.window.set_ime_inhibitor(ImeInhibitor::VI, vi_mode);
 
             processor.ctx.update_cursor_blinking();
-            processor.reset_mouse_cursor();
+
+            // The pointer is above a different terminal without having moved.
+            processor.sync_pointer();
         });
 
         // The new pane never has an active search.
@@ -860,37 +1037,19 @@ impl EventHandler<'_> {
 
         self.window.dirty = true;
     }
-}
 
-impl BatchHandler<WinitEvent<Event>> for EventHandler<'_> {
-    fn active_pane(&self) -> PaneId {
-        self.window.panes.active_id()
+    /// Remove a pane from the window, shutting down its PTY.
+    fn remove_pane(&mut self, pane_id: PaneId) {
+        if let Some(pane) = self.window.panes.remove(pane_id) {
+            // Unschedule pending events of the pane.
+            self.scheduler.unschedule_pane(pane_id);
+
+            // Shutdown the PTY of the pane.
+            drop(pane);
+        }
     }
 
-    fn has_pane(&self, pane_id: PaneId) -> bool {
-        self.window.panes.contains(pane_id)
-    }
-
-    fn handle_batch(&mut self, batch: &mut Batch<'_, WinitEvent<Event>>) {
-        let old_is_searching = self.old_is_searching;
-
-        let display_updated = self.with_pane(batch.pane_id(), |processor| {
-            while let Some(event) = batch.next_event() {
-                processor.handle_event(event);
-
-                // Pane operations must be applied before any other event is handled, which
-                // requires unlocking the terminal first.
-                if !processor.ctx.pane_ops.is_empty() {
-                    batch.interrupt();
-                }
-            }
-
-            // Keep the terminal of the last batch locked for updating the display.
-            batch.is_last() && WindowContext::update_display(&mut processor.ctx, old_is_searching)
-        });
-
-        self.display_updated |= display_updated.unwrap_or(false);
-
-        self.apply_pane_ops();
+    fn close_window(&mut self) {
+        event::close_window(&mut self.window.display.window, self.event_proxy);
     }
 }

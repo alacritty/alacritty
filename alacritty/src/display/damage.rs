@@ -63,13 +63,26 @@ impl DamageTracker {
     }
 
     /// Resize the damage information in the tracker.
-    pub fn resize(&mut self, screen_lines: usize, columns: usize) {
+    ///
+    /// The tracker must always match the dimensions of its terminal, so this is limited to the
+    /// place which resizes both of them.
+    pub(super) fn resize(&mut self, screen_lines: usize, columns: usize) {
         self.screen_lines = screen_lines;
         self.columns = columns;
         for frame in &mut self.frames {
             frame.reset(screen_lines, columns);
         }
         self.frame().full = true;
+
+        // Positions of the old grid aren't necessarily part of the new one.
+        self.old_vi_cursor = None;
+        self.old_selection = None;
+    }
+
+    /// Number of lines tracked for each of the frames.
+    #[cfg(test)]
+    pub(super) fn tracked_lines(&self) -> [usize; 2] {
+        [self.frames[0].lines.len(), self.frames[1].lines.len()]
     }
 
     /// Damage vi cursor inside the viewport.
@@ -129,7 +142,9 @@ impl DamageTracker {
             let start = cmp::max(selection.start.line.0 + display_offset, 0) as usize;
             let end = (selection.end.line.0 + display_offset).clamp(0, last_visible_line) as usize;
             for line in start..=end {
-                self.frame().lines[line].expand(0, columns - 1);
+                if let Some(line) = self.frame().lines.get_mut(line) {
+                    line.expand(0, columns - 1);
+                }
             }
         }
     }
@@ -148,14 +163,23 @@ pub struct FrameDamage {
 
 impl FrameDamage {
     /// Damage line for the given frame.
+    ///
+    /// Lines which aren't tracked by the frame are ignored.
     #[inline]
     pub fn damage_line(&mut self, damage: LineDamageBounds) {
-        self.lines[damage.line].expand(damage.left, damage.right);
+        if let Some(line) = self.lines.get_mut(damage.line) {
+            line.expand(damage.left, damage.right);
+        }
     }
 
+    /// Damage a single cell for the given frame.
+    ///
+    /// Points in lines which aren't tracked by the frame are ignored.
     #[inline]
     pub fn damage_point(&mut self, point: Point<usize>) {
-        self.lines[point.line].expand(point.column.0, point.column.0);
+        if let Some(line) = self.lines.get_mut(point.line) {
+            line.expand(point.column.0, point.column.0);
+        }
     }
 
     /// Mark the frame as fully damaged.
@@ -191,10 +215,16 @@ impl FrameDamage {
     }
 
     /// Check if a range is damaged.
+    ///
+    /// Ranges reaching beyond the lines tracked by the frame are always damaged, since nothing
+    /// is known about their content.
     #[inline]
     pub fn intersects(&self, start: Point<usize>, end: Point<usize>) -> bool {
-        let start_line = &self.lines[start.line];
-        let end_line = &self.lines[end.line];
+        let (start_line, end_line) = match (self.lines.get(start.line), self.lines.get(end.line)) {
+            (Some(start_line), Some(end_line)) => (start_line, end_line),
+            _ => return true,
+        };
+
         self.full
             || (start_line.left..=start_line.right).contains(&start.column)
             || (end_line.left..=end_line.right).contains(&end.column)
@@ -302,6 +332,8 @@ fn merge_rects(lhs: Rect, rhs: Rect) -> Rect {
 mod tests {
     use super::*;
 
+    use alacritty_terminal::index::{Column, Line};
+
     #[test]
     fn damage_rect_math() {
         let rect_side = 10;
@@ -383,5 +415,97 @@ mod tests {
         });
         assert_eq!(frame_damage.rects[0].y, viewport_y_to_damage_y(&size_info, y, height));
         assert_eq!(damage_y_to_viewport_y(&size_info, &frame_damage.rects[0]), y);
+    }
+
+    /// Damage of the active frame for a terminal with cells of 10 by 20 pixels.
+    fn shaped_damage(tracker: &DamageTracker) -> Vec<Rect> {
+        let width = tracker.columns as f32 * 10.;
+        let height = tracker.screen_lines as f32 * 20.;
+        let size_info: SizeInfo<u32> = SizeInfo::new(width, height, 10., 20., 0., 0., false).into();
+
+        tracker.shape_frame_damage(size_info)
+    }
+
+    fn selection(start_line: i32, end_line: i32) -> SelectionRange {
+        let start = Point::new(Line(start_line), Column(0));
+        let end = Point::new(Line(end_line), Column(3));
+        SelectionRange::new(start, end, false)
+    }
+
+    #[test]
+    fn resize_forgets_positions_of_old_grid() {
+        let mut tracker = DamageTracker::new(10, 20);
+        tracker.swap_damage();
+
+        // Draw a frame with the vi mode cursor and a selection in the last lines.
+        tracker.damage_vi_cursor(Some(Point::new(9, Column(3))));
+        tracker.damage_selection(Some(selection(7, 9)), 0);
+        tracker.swap_damage();
+
+        tracker.resize(1, 20);
+
+        // Neither of them is a position of the new grid.
+        assert_eq!(tracker.old_vi_cursor, None);
+        assert_eq!(tracker.old_selection, None);
+    }
+
+    #[test]
+    fn vi_cursor_of_old_grid_is_never_damaged() {
+        let mut tracker = DamageTracker::new(10, 20);
+        tracker.swap_damage();
+        tracker.damage_vi_cursor(Some(Point::new(9, Column(3))));
+        tracker.swap_damage();
+
+        // The frame after the resize is presented without the terminal having been drawn,
+        // which is what happens for a pane without room for any of its cells.
+        tracker.resize(1, 20);
+        tracker.swap_damage();
+
+        // Only the line of the new grid is damaged, once the terminal is drawn again.
+        tracker.damage_vi_cursor(Some(Point::new(0, Column(0))));
+        tracker.damage_selection(None, 0);
+        assert_eq!(shaped_damage(&tracker).len(), 1);
+    }
+
+    #[test]
+    fn damage_outside_of_tracked_lines_is_ignored() {
+        let mut tracker = DamageTracker::new(2, 20);
+        tracker.swap_damage();
+
+        tracker.frame().damage_point(Point::new(2, Column(0)));
+        tracker.frame().damage_point(Point::new(usize::MAX, Column(5)));
+        tracker.frame().damage_line(LineDamageBounds::new(2, 0, 19));
+        tracker.frame().damage_line(LineDamageBounds::new(usize::MAX, 3, 5));
+        assert_eq!(shaped_damage(&tracker), []);
+
+        // Lines of the grid are damaged like before.
+        tracker.frame().damage_point(Point::new(1, Column(4)));
+        assert_eq!(shaped_damage(&tracker).len(), 1);
+        assert!(tracker.frame().intersects(Point::new(1, Column(4)), Point::new(1, Column(4))));
+        assert!(!tracker.frame().intersects(Point::new(0, Column(0)), Point::new(0, Column(9))));
+
+        tracker.swap_damage();
+        tracker.frame().damage_line(LineDamageBounds::new(0, 2, 6));
+        assert_eq!(shaped_damage(&tracker).len(), 1);
+        assert!(tracker.frame().intersects(Point::new(0, Column(6)), Point::new(1, Column(0))));
+        assert!(!tracker.frame().intersects(Point::new(0, Column(7)), Point::new(1, Column(0))));
+    }
+
+    #[test]
+    fn range_outside_of_tracked_lines_is_damaged() {
+        let mut tracker = DamageTracker::new(2, 20);
+        tracker.swap_damage();
+
+        // Nothing is known about lines which aren't tracked, so they can't be reused.
+        let frame = tracker.frame();
+        assert!(frame.intersects(Point::new(0, Column(0)), Point::new(2, Column(0))));
+        assert!(frame.intersects(Point::new(5, Column(0)), Point::new(7, Column(3))));
+        assert!(frame.intersects(Point::new(usize::MAX, Column(0)), Point::new(0, Column(3))));
+
+        // Ranges inside of the grid are checked like before.
+        assert!(!frame.intersects(Point::new(0, Column(0)), Point::new(1, Column(19))));
+        frame.damage_point(Point::new(1, Column(19)));
+        assert!(frame.intersects(Point::new(0, Column(0)), Point::new(1, Column(19))));
+        assert!(!frame.intersects(Point::new(0, Column(0)), Point::new(1, Column(18))));
     }
 }

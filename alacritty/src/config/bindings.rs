@@ -223,8 +223,14 @@ pub enum Action {
     /// Create new window in a tab.
     CreateNewTab,
 
-    /// Create a new pane in the current window.
+    /// Create a new pane in the current window, next to the longer side of the active pane.
     CreateNewPane,
+
+    /// Create a new pane to the right of the active pane.
+    SplitRight,
+
+    /// Create a new pane below the active pane.
+    SplitDown,
 
     /// Focus the next pane of the current window.
     FocusNextPane,
@@ -562,7 +568,8 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
 pub fn pane_key_bindings() -> Vec<KeyBinding> {
     bindings!(
         KeyBinding;
-        "d",    ModifiersState::CONTROL | ModifiersState::SHIFT;                                         Action::CreateNewPane;
+        "d",    ModifiersState::CONTROL | ModifiersState::SHIFT;                                         Action::SplitRight;
+        "e",    ModifiersState::CONTROL | ModifiersState::SHIFT;                                         Action::SplitDown;
         "}",    ModifiersState::CONTROL | ModifiersState::SHIFT;                                         Action::FocusNextPane;
         "{",    ModifiersState::CONTROL | ModifiersState::SHIFT;                                         Action::FocusPreviousPane;
         Tab,    ModifiersState::CONTROL;                                                                 Action::FocusNextPane;
@@ -576,7 +583,8 @@ pub fn pane_key_bindings() -> Vec<KeyBinding> {
 pub fn pane_key_bindings() -> Vec<KeyBinding> {
     bindings!(
         KeyBinding;
-        "d",    ModifiersState::SUPER;                                         Action::CreateNewPane;
+        "d",    ModifiersState::SUPER;                                         Action::SplitRight;
+        "d",    ModifiersState::SUPER | ModifiersState::SHIFT;                 Action::SplitDown;
         "]",    ModifiersState::SUPER;                                         Action::FocusNextPane;
         "[",    ModifiersState::SUPER;                                         Action::FocusPreviousPane;
         "w",    ModifiersState::SUPER | ModifiersState::SHIFT;                 Action::ClosePane;
@@ -1489,8 +1497,10 @@ mod tests {
     }
 
     /// Actions for managing panes.
-    const PANE_ACTIONS: [Action; 4] = [
+    const PANE_ACTIONS: [Action; 6] = [
         Action::CreateNewPane,
+        Action::SplitRight,
+        Action::SplitDown,
         Action::FocusNextPane,
         Action::FocusPreviousPane,
         Action::ClosePane,
@@ -1520,7 +1530,15 @@ mod tests {
 
     #[test]
     fn pane_actions_deserialize() {
-        let names = ["CreateNewPane", "FocusNextPane", "FocusPreviousPane", "ClosePane"];
+        let names = [
+            "CreateNewPane",
+            "SplitRight",
+            "SplitDown",
+            "FocusNextPane",
+            "FocusPreviousPane",
+            "ClosePane",
+        ];
+        assert_eq!(names.len(), PANE_ACTIONS.len());
 
         for (name, action) in names.into_iter().zip(PANE_ACTIONS) {
             let binding = format!("key = \"A\"\nmods = \"Control\"\naction = \"{name}\"");
@@ -1538,7 +1556,10 @@ mod tests {
         // additional binding which doesn't depend on the keyboard layout.
         let focus_bindings = if cfg!(target_os = "macos") { 1 } else { 2 };
         let expected = [
-            (Action::CreateNewPane, 1),
+            // Splitting along the longer side is only available to custom bindings.
+            (Action::CreateNewPane, 0),
+            (Action::SplitRight, 1),
+            (Action::SplitDown, 1),
             (Action::FocusNextPane, focus_bindings),
             (Action::FocusPreviousPane, focus_bindings),
             (Action::ClosePane, 1),
@@ -1597,7 +1618,13 @@ mod tests {
         // Pane bindings are available in all modes.
         let modes = [BindingMode::empty(), BindingMode::VI, BindingMode::SEARCH | BindingMode::VI];
         for mode in modes {
-            assert!(triggers(mode, command, "d", &Action::CreateNewPane));
+            // The key is matched in lowercase, even while `Shift` is held.
+            assert!(triggers(mode, command, "d", &Action::SplitRight));
+            assert!(triggers(mode, command_shift, "d", &Action::SplitDown));
+            assert!(!triggers(mode, command, "d", &Action::SplitDown));
+            assert!(!triggers(mode, command_shift, "d", &Action::SplitRight));
+            assert!(!triggers(mode, command, "d", &Action::CreateNewPane));
+
             assert!(triggers(mode, command, "]", &Action::FocusNextPane));
             assert!(triggers(mode, command, "[", &Action::FocusPreviousPane));
             assert!(triggers(mode, command_shift, "w", &Action::ClosePane));
@@ -1617,7 +1644,12 @@ mod tests {
         // Pane bindings are available in all modes.
         let modes = [BindingMode::empty(), BindingMode::VI, BindingMode::SEARCH | BindingMode::VI];
         for mode in modes {
-            assert!(triggers(mode, control_shift, "d", &Action::CreateNewPane));
+            // The key is matched in lowercase, even while `Shift` is held.
+            assert!(triggers(mode, control_shift, "d", &Action::SplitRight));
+            assert!(triggers(mode, control_shift, "e", &Action::SplitDown));
+            assert!(!triggers(mode, control_shift, "d", &Action::SplitDown));
+            assert!(!triggers(mode, control_shift, "e", &Action::SplitRight));
+            assert!(!triggers(mode, control_shift, "d", &Action::CreateNewPane));
             assert!(triggers(mode, control_shift, "w", &Action::ClosePane));
 
             // With `Shift` held, the bracket keys are reported as their shifted characters.

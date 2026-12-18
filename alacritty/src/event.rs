@@ -8,8 +8,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt::Debug;
-#[cfg(not(windows))]
-use std::os::unix::io::RawFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -31,7 +29,7 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop, EventLoopProxy};
 use winit::raw_window_handle::HasDisplayHandle;
-use winit::window::WindowId;
+use winit::window::{CursorIcon, WindowId};
 
 use alacritty_terminal::event::{Event as TerminalEvent, EventListener, Notify};
 use alacritty_terminal::event_loop::Notifier;
@@ -54,14 +52,15 @@ use crate::daemon::spawn_daemon;
 use crate::display::color::Rgb;
 use crate::display::hint::HintMatch;
 use crate::display::window::{ImeInhibitor, Window};
-use crate::display::{Display, Preedit, SizeInfo};
+use crate::display::{Display, PaneView, Preedit, SizeInfo};
 use crate::input::{self, ActionContext as _, FONT_SIZE_STEP};
+use crate::layout::{Layout, Rect};
 use crate::logging::{LOG_TARGET_CONFIG, LOG_TARGET_WINIT};
 #[cfg(target_os = "macos")]
 use crate::macos;
 use crate::message_bar::{Message, MessageBuffer};
 #[cfg(not(windows))]
-use crate::pane::foreground_working_directory;
+use crate::pane::PaneChild;
 use crate::pane::{PaneId, PaneOp, clipboard_access_allowed, pane_is_focused};
 #[cfg(unix)]
 use crate::polling::ipc::{self, SocketReply};
@@ -446,11 +445,12 @@ impl ApplicationHandler<Event> for Processor {
                 }
             },
             (EventType::Terminal(TerminalEvent::Wakeup), Some(window_id)) => {
-                // Ignore wakeups from panes which aren't visible or have been closed already.
+                // Every pane of a window is visible, so only wakeups from panes which have been
+                // closed already are ignored.
                 let window_context = self
                     .windows
                     .get_mut(window_id)
-                    .filter(|window| pane_id.is_some_and(|pane_id| window.is_active_pane(pane_id)));
+                    .filter(|window| pane_id.is_some_and(|pane_id| window.has_pane(pane_id)));
                 if let Some(window_context) = window_context {
                     window_context.dirty = true;
                     if window_context.display.window.has_frame {
@@ -642,7 +642,7 @@ pub enum EventType {
 }
 
 impl EventType {
-    /// Check if this event must be ignored by panes which aren't visible.
+    /// Check if this event must be ignored by panes which aren't active.
     ///
     /// Timers are unscheduled when their pane is left, but events which were emitted already can
     /// still arrive afterwards.
@@ -707,6 +707,12 @@ impl SearchState {
         self.focused_match = None;
     }
 
+    /// Focus a match, like a search finding it.
+    #[cfg(test)]
+    pub fn focus_match(&mut self, focused_match: Match) {
+        self.focused_match = Some(focused_match);
+    }
+
     /// Active search dfas.
     pub fn dfas(&mut self) -> Option<&mut RegexSearch> {
         self.dfas.as_mut()
@@ -766,6 +772,9 @@ pub struct ActionContext<'a, N, T> {
     pub touch: &'a mut TouchPurpose,
     pub modifiers: &'a mut Modifiers,
     pub display: &'a mut Display,
+
+    /// State for displaying the terminal of the pane.
+    pub view: &'a mut PaneView,
     pub message_buffer: &'a mut MessageBuffer,
     pub config: &'a UiConfig,
     pub cursor_blink_timed_out: &'a mut bool,
@@ -776,15 +785,15 @@ pub struct ActionContext<'a, N, T> {
     pub scheduler: &'a mut Scheduler,
     pub search_state: &'a mut SearchState,
     pub inline_search_state: &'a mut InlineSearchState,
+
+    /// Arrangement of the window's panes.
+    pub layout: &'a Layout,
     pub dirty: &'a mut bool,
     pub occluded: &'a mut bool,
     pub preserve_title: bool,
+    /// Process running inside the PTY of the pane.
     #[cfg(not(windows))]
-    pub master_fd: RawFd,
-    #[cfg(not(windows))]
-    pub shell_pid: u32,
-    #[cfg(not(windows))]
-    pub child_exited: bool,
+    pub child: &'a PaneChild,
 }
 
 impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionContext<'a, N, T> {
@@ -801,7 +810,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
 
     #[inline]
     fn size_info(&self) -> SizeInfo {
-        self.display.size_info
+        *self.view.size_info()
     }
 
     #[inline]
@@ -839,7 +848,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
             || self.mouse.right_button_state == ElementState::Pressed
         {
             let display_offset = self.terminal.grid().display_offset();
-            let point = self.mouse.point(&self.size_info(), display_offset);
+            let point = self.mouse.point(&self.size_info(), self.view.rect(), display_offset);
             self.update_selection(point, self.mouse.cell_side);
         }
 
@@ -958,6 +967,37 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     }
 
     #[inline]
+    fn view(&mut self) -> &mut PaneView {
+        self.view
+    }
+
+    #[inline]
+    fn pane_rect(&self) -> Rect {
+        self.view.rect()
+    }
+
+    #[inline]
+    fn is_split(&self) -> bool {
+        self.layout.is_split()
+    }
+
+    #[inline]
+    fn set_mouse_cursor(&mut self, cursor: CursorIcon) {
+        self.display.window.set_mouse_cursor(cursor);
+    }
+
+    #[inline]
+    fn highlighted_hint(&self) -> Option<&HintMatch> {
+        self.display.highlighted_hint.as_ref()
+    }
+
+    fn stop_selection_scrolling(&mut self) {
+        let window_id = self.display.window.id();
+        let timer_id = TimerId::for_pane(Topic::SelectionScrolling, window_id, self.pane_id);
+        self.scheduler.unschedule(timer_id);
+    }
+
+    #[inline]
     fn terminal(&self) -> &Term<T> {
         self.terminal
     }
@@ -997,8 +1037,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     #[cfg(not(windows))]
     fn create_new_window(&mut self, #[cfg(target_os = "macos")] tabbing_id: Option<String>) {
         let mut options = WindowOptions::default();
-        options.terminal_options.working_directory =
-            foreground_working_directory(self.master_fd, self.shell_pid, self.child_exited);
+        options.terminal_options.working_directory = self.child.working_directory();
 
         #[cfg(target_os = "macos")]
         {
@@ -1021,8 +1060,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         S: AsRef<OsStr>,
     {
         #[cfg(not(windows))]
-        let working_directory =
-            foreground_working_directory(self.master_fd, self.shell_pid, self.child_exited);
+        let working_directory = self.child.working_directory();
         #[cfg(not(windows))]
         let result = spawn_daemon(program, args, working_directory);
         #[cfg(windows)]
@@ -1092,7 +1130,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         // Remove vi mode IME inhibitor, so the user can input the target character.
         self.window().set_ime_inhibitor(ImeInhibitor::VI, false);
 
-        self.display.damage_tracker.frame().mark_fully_damaged();
+        self.view.damage_tracker.frame().mark_fully_damaged();
         self.display.pending_update.dirty = true;
     }
 
@@ -1323,7 +1361,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
             self.schedule_blinking();
 
             // Mark the cursor as visible and queue redraw if the cursor was hidden.
-            if mem::take(&mut self.display.cursor_hidden) {
+            if mem::take(&mut self.view.cursor_hidden) {
                 *self.dirty = true;
             }
         } else if *self.cursor_blink_timed_out {
@@ -1406,7 +1444,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
 
         // Load mouse point, treating message bar and padding as the closest cell.
         let display_offset = self.terminal().grid().display_offset();
-        let point = self.mouse().point(&self.size_info(), display_offset);
+        let point = self.mouse().point(&self.size_info(), self.view.rect(), display_offset);
 
         let cell_side = self.mouse().cell_side;
 
@@ -1536,7 +1574,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
             // If we had search running when leaving Vi mode we should mark terminal fully damaged
             // to cleanup highlighted results.
             if self.search_state.dfas.take().is_some() {
-                self.display.damage_tracker.frame().mark_fully_damaged();
+                self.view.damage_tracker.frame().mark_fully_damaged();
             }
         } else {
             self.clear_selection();
@@ -1739,7 +1777,7 @@ impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
         let vi_mode = self.terminal.mode().contains(TermMode::VI);
         self.window().set_ime_inhibitor(ImeInhibitor::VI, vi_mode);
 
-        self.display.damage_tracker.frame().mark_fully_damaged();
+        self.view.damage_tracker.frame().mark_fully_damaged();
         self.display.pending_update.dirty = true;
         self.search_state.history_index = None;
 
@@ -1782,11 +1820,13 @@ impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
         // Reset blinking timeout.
         *self.cursor_blink_timed_out = false;
 
+        // Only the terminal of the active pane is ever focused, so the cursors of all other
+        // panes never blink and are always shown.
         if blinking && self.terminal.is_focused {
             self.schedule_blinking();
             self.schedule_blinking_timeout();
-        } else if self.is_active_pane {
-            self.display.cursor_hidden = false;
+        } else {
+            self.view.cursor_hidden = false;
             *self.dirty = true;
         }
     }
@@ -1869,6 +1909,36 @@ pub enum TouchPurpose {
     Invalid(HashSet<u64, RandomState>),
 }
 
+impl TouchPurpose {
+    /// Invalidate the gesture, with `touch` being the ID of another touch which is part of it.
+    ///
+    /// The gesture stays invalid until all of its touches have ended, so none of them is used
+    /// for anything else. Without any touch, there is no gesture to invalidate.
+    pub fn invalidate(&mut self, touch: Option<u64>) {
+        let mut slots = HashSet::default();
+        match mem::take(self) {
+            TouchPurpose::None => (),
+            TouchPurpose::Tap(event)
+            | TouchPurpose::Scroll(event)
+            | TouchPurpose::Select(event)
+            | TouchPurpose::ZoomPendingSlot(event) => {
+                slots.insert(event.id);
+            },
+            TouchPurpose::Zoom(zoom) => {
+                let (first, second) = zoom.slots();
+                slots.insert(first.id);
+                slots.insert(second.id);
+            },
+            TouchPurpose::Invalid(invalid) => slots = invalid,
+        }
+        slots.extend(touch);
+
+        if !slots.is_empty() {
+            *self = TouchPurpose::Invalid(slots);
+        }
+    }
+}
+
 /// Touch zooming state.
 #[derive(Debug)]
 pub struct TouchZoom {
@@ -1927,8 +1997,35 @@ pub struct Mouse {
     pub block_hint_launcher: bool,
     pub hint_highlight_dirty: bool,
     pub inside_text_area: bool,
+
+    /// Whether the next release of the left button is ignored.
+    ///
+    /// The release of a held button is handled before the user has released it, once its pane
+    /// stops receiving the input of the mouse or its cells are moved. The release of the user
+    /// must not be handled a second time, whichever pane is the active one when it arrives.
+    /// Every press of the button starts over.
+    pub left_release_ignored: bool,
+
+    /// Whether the next release of the middle button is ignored.
+    pub middle_release_ignored: bool,
+
+    /// Whether the next release of the right button is ignored.
+    pub right_release_ignored: bool,
+
+    /// Horizontal position in the pixels of the window.
+    ///
+    /// This is always inside of the pane which received the last motion, see [`Self::position`]
+    /// for the position inside of a pane.
     pub x: usize,
+
+    /// Vertical position in the pixels of the window.
     pub y: usize,
+
+    /// Last position reported for the pointer in the pixels of the window.
+    ///
+    /// Other than the position above, this isn't limited to any pane. It is `None` while the
+    /// position of the pointer is unknown, like after it has left the window.
+    pub pointer: Option<(i32, i32)>,
 }
 
 impl Default for Mouse {
@@ -1944,7 +2041,11 @@ impl Default for Mouse {
             hint_highlight_dirty: Default::default(),
             block_hint_launcher: Default::default(),
             inside_text_area: Default::default(),
+            left_release_ignored: Default::default(),
+            middle_release_ignored: Default::default(),
+            right_release_ignored: Default::default(),
             accumulated_scroll: Default::default(),
+            pointer: Default::default(),
             x: Default::default(),
             y: Default::default(),
         }
@@ -1952,16 +2053,78 @@ impl Default for Mouse {
 }
 
 impl Mouse {
+    /// Forget everything which refers to the cells of a terminal.
+    ///
+    /// This must be called once a different terminal is below the mouse or the cells of the
+    /// terminal have moved, to ensure no click or drag is continued at a different position.
+    pub fn reset_grid_state(&mut self) {
+        self.left_button_state = ElementState::Released;
+        self.middle_button_state = ElementState::Released;
+        self.right_button_state = ElementState::Released;
+        self.click_state = ClickState::None;
+
+        // A button which is still held by the user was pressed for other cells, so its release
+        // must never launch the hint which is below the mouse by then.
+        self.block_hint_launcher = true;
+
+        // Hints are only highlighted again once the mouse was updated for the new cells.
+        self.inside_text_area = false;
+        self.hint_highlight_dirty = true;
+    }
+
+    /// Ignore the next release of a button, since its release was handled already.
+    ///
+    /// Only the left, middle and right button are tracked.
+    pub fn ignore_next_release(&mut self, button: MouseButton) {
+        if let Some(release_ignored) = self.release_ignored_mut(button) {
+            *release_ignored = true;
+        }
+    }
+
+    /// Check if the next release of a button is ignored, with its input being handled again
+    /// afterwards.
+    ///
+    /// This must be called for every press and release of a button. It is its release which
+    /// is ignored, while its press only starts over.
+    pub fn take_ignored_release(&mut self, button: MouseButton) -> bool {
+        self.release_ignored_mut(button).is_some_and(mem::take)
+    }
+
+    /// Whether the next release of a button is ignored, for the buttons with a tracked state.
+    fn release_ignored_mut(&mut self, button: MouseButton) -> Option<&mut bool> {
+        match button {
+            MouseButton::Left => Some(&mut self.left_release_ignored),
+            MouseButton::Middle => Some(&mut self.middle_release_ignored),
+            MouseButton::Right => Some(&mut self.right_release_ignored),
+            _ => None,
+        }
+    }
+
+    /// Position of the mouse in the pixels of a pane.
+    ///
+    /// The position is relative to the top-left corner of `pane`, which is the pane's rectangle
+    /// inside of the window. Positions to the left of the pane or above it are clamped to its
+    /// closest pixel.
+    #[inline]
+    pub fn position(&self, pane: Rect) -> (usize, usize) {
+        (self.x.saturating_sub(pane.x as usize), self.y.saturating_sub(pane.y as usize))
+    }
+
     /// Convert mouse pixel coordinates to viewport point.
+    ///
+    /// The terminal with the supplied size is displayed by `pane`, which is the pane's rectangle
+    /// inside of the window.
     ///
     /// If the coordinates are outside of the terminal grid, like positions inside the padding, the
     /// coordinates will be clamped to the closest grid coordinates.
     #[inline]
-    pub fn point(&self, size: &SizeInfo, display_offset: usize) -> Point {
-        let col = self.x.saturating_sub(size.padding_x() as usize) / (size.cell_width() as usize);
+    pub fn point(&self, size: &SizeInfo, pane: Rect, display_offset: usize) -> Point {
+        let (x, y) = self.position(pane);
+
+        let col = x.saturating_sub(size.padding_x() as usize) / (size.cell_width() as usize);
         let col = min(Column(col), size.last_column());
 
-        let line = self.y.saturating_sub(size.padding_y() as usize) / (size.cell_height() as usize);
+        let line = y.saturating_sub(size.padding_y() as usize) / (size.cell_height() as usize);
         let line = min(line, size.bottommost_line().0 as usize);
 
         term::viewport_to_point(display_offset, Point::new(line, col))
@@ -1991,7 +2154,8 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
     pub fn handle_event(&mut self, event: WinitEvent<Event>) {
         match event {
             WinitEvent::UserEvent(Event { payload, .. }) => match payload {
-                // Ignore viewport changes for panes which aren't visible anymore.
+                // Ignore viewport changes requested by the timers of panes which aren't active
+                // anymore.
                 payload if payload.requires_active_pane() && !self.ctx.is_active_pane => (),
                 EventType::SearchNext => self.ctx.goto_match(None),
                 EventType::Scroll(scroll) => self.ctx.scroll(scroll),
@@ -1999,9 +2163,10 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                     // Only change state when timeout isn't reached, since we could get
                     // BlinkCursor and BlinkCursorTimeout events at the same time.
                     //
-                    // Timers of panes which aren't visible anymore are ignored.
+                    // Timers of panes which aren't active anymore are ignored, so their cursors
+                    // are never hidden.
                     if !*self.ctx.cursor_blink_timed_out && self.ctx.is_active_pane {
-                        self.ctx.display.cursor_hidden ^= true;
+                        self.ctx.view.cursor_hidden ^= true;
                         *self.ctx.dirty = true;
                     }
                 },
@@ -2012,10 +2177,8 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                         TimerId::for_pane(Topic::BlinkCursor, window_id, self.ctx.pane_id);
                     self.ctx.scheduler.unschedule(timer_id);
                     *self.ctx.cursor_blink_timed_out = true;
-                    if self.ctx.is_active_pane {
-                        self.ctx.display.cursor_hidden = false;
-                        *self.ctx.dirty = true;
-                    }
+                    self.ctx.view.cursor_hidden = false;
+                    *self.ctx.dirty = true;
                 },
                 // Add message only if it's not already queued.
                 EventType::Message(message) if !self.ctx.message_buffer.is_queued(&message) => {
@@ -2047,16 +2210,15 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                         // Set window urgency hint when window is not focused.
                         //
                         // The focus of the terminal isn't used here, since the terminals of panes
-                        // which aren't visible are never focused.
+                        // which aren't active are never focused.
                         let focused = *self.ctx.window_focused;
                         if !focused && self.ctx.terminal.mode().contains(TermMode::URGENCY_HINTS) {
                             self.ctx.window().set_urgent(true);
                         }
 
-                        // Ring visual bell, unless the pane isn't visible.
-                        if self.ctx.is_active_pane {
-                            self.ctx.display.visual_bell.ring();
-                        }
+                        // Ring the visual bell of the pane itself, which is confined to its
+                        // rectangle.
+                        self.ctx.view.visual_bell.ring();
 
                         // Execute bell command.
                         if let Some(bell_command) = &self.ctx.config.bell.command {
@@ -2185,6 +2347,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                     },
                     WindowEvent::CursorLeft { .. } => {
                         self.ctx.mouse.inside_text_area = false;
+                        self.ctx.mouse.pointer = None;
 
                         if self.ctx.display().highlighted_hint.is_some() {
                             *self.ctx.dirty = true;
@@ -2272,7 +2435,8 @@ impl EventListener for EventProxy {
 mod tests {
     use super::*;
 
-    use winit::event::DeviceId;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, TouchPhase};
 
     use crate::message_bar::MessageType;
 
@@ -2368,7 +2532,7 @@ mod tests {
 
     #[test]
     fn scrolling_and_search_timers_require_active_pane() {
-        // Both change the viewport, which is only valid for the pane the user is looking at.
+        // Both change the viewport, which is only valid for the pane the user is working with.
         assert!(EventType::Scroll(Scroll::Delta(1)).requires_active_pane());
         assert!(EventType::SearchNext.requires_active_pane());
 
@@ -2386,5 +2550,231 @@ mod tests {
         for payload in other_payloads {
             assert!(!payload.requires_active_pane(), "{payload:?}");
         }
+    }
+
+    fn touch(id: u64) -> TouchEvent {
+        TouchEvent {
+            device_id: DeviceId::dummy(),
+            phase: TouchPhase::Started,
+            location: PhysicalPosition::new(10., 20.),
+            force: None,
+            id,
+        }
+    }
+
+    /// IDs of the touches of an invalid gesture in ascending order.
+    fn invalid_touches(touch_purpose: &TouchPurpose) -> Option<Vec<u64>> {
+        match touch_purpose {
+            TouchPurpose::Invalid(slots) => {
+                let mut slots: Vec<_> = slots.iter().copied().collect();
+                slots.sort_unstable();
+                Some(slots)
+            },
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn invalidated_touch_gesture_keeps_track_of_its_touches() {
+        let gestures = [
+            (TouchPurpose::Tap(touch(3)), vec![3]),
+            (TouchPurpose::Scroll(touch(4)), vec![4]),
+            (TouchPurpose::Select(touch(5)), vec![5]),
+            (TouchPurpose::ZoomPendingSlot(touch(6)), vec![6]),
+            (TouchPurpose::Zoom(TouchZoom::new((touch(7), touch(9)))), vec![7, 9]),
+        ];
+
+        for (mut touch_purpose, touches) in gestures {
+            touch_purpose.invalidate(None);
+
+            // The gesture is only over once every finger was lifted.
+            assert_eq!(invalid_touches(&touch_purpose), Some(touches), "{touch_purpose:?}");
+        }
+
+        // More touches can become part of a gesture which is invalid already.
+        let mut touch_purpose = TouchPurpose::Scroll(touch(4));
+        touch_purpose.invalidate(Some(8));
+        assert_eq!(invalid_touches(&touch_purpose), Some(vec![4, 8]));
+        touch_purpose.invalidate(Some(2));
+        touch_purpose.invalidate(None);
+        assert_eq!(invalid_touches(&touch_purpose), Some(vec![2, 4, 8]));
+
+        // A touch is invalid without any other touch as well.
+        let mut touch_purpose = TouchPurpose::None;
+        touch_purpose.invalidate(Some(1));
+        assert_eq!(invalid_touches(&touch_purpose), Some(vec![1]));
+    }
+
+    #[test]
+    fn touch_gesture_is_only_invalidated_with_touches() {
+        let mut touch_purpose = TouchPurpose::None;
+
+        touch_purpose.invalidate(None);
+
+        // The next touch starts a new gesture.
+        assert!(matches!(touch_purpose, TouchPurpose::None));
+    }
+
+    #[test]
+    fn grid_state_of_mouse_is_reset() {
+        let mut mouse = Mouse {
+            left_button_state: ElementState::Pressed,
+            middle_button_state: ElementState::Pressed,
+            right_button_state: ElementState::Pressed,
+            click_state: ClickState::DoubleClick,
+            inside_text_area: true,
+            left_release_ignored: true,
+            right_release_ignored: true,
+            pointer: Some((57, 123)),
+            x: 57,
+            y: 123,
+            ..Mouse::default()
+        };
+
+        mouse.reset_grid_state();
+
+        // Neither a drag nor a multi-click is continued in cells which have moved.
+        assert_eq!(mouse.left_button_state, ElementState::Released);
+        assert_eq!(mouse.middle_button_state, ElementState::Released);
+        assert_eq!(mouse.right_button_state, ElementState::Released);
+        assert_eq!(mouse.click_state, ClickState::None);
+
+        // The hint below the mouse is cleared and stays so until the mouse is updated for the
+        // new cells.
+        assert!(!mouse.inside_text_area);
+        assert!(mouse.hint_highlight_dirty);
+
+        // The release of a button which was pressed for other cells never launches a hint.
+        assert!(mouse.block_hint_launcher);
+
+        // The pointer itself hasn't moved.
+        assert_eq!(mouse.pointer, Some((57, 123)));
+        assert_eq!((mouse.x, mouse.y), (57, 123));
+
+        // The buttons are still held by the user, so their releases are still to come.
+        assert!(mouse.left_release_ignored);
+        assert!(!mouse.middle_release_ignored);
+        assert!(mouse.right_release_ignored);
+    }
+
+    /// Buttons whose next release is ignored, in the order left, middle, right.
+    fn ignored_releases(mouse: &Mouse) -> [bool; 3] {
+        [mouse.left_release_ignored, mouse.middle_release_ignored, mouse.right_release_ignored]
+    }
+
+    #[test]
+    fn ignored_release_of_button_is_taken_once() {
+        let mut mouse = Mouse::default();
+        assert!(!mouse.take_ignored_release(MouseButton::Left));
+        assert!(!mouse.take_ignored_release(MouseButton::Middle));
+        assert!(!mouse.take_ignored_release(MouseButton::Right));
+
+        for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+            let mut mouse = Mouse::default();
+            mouse.ignore_next_release(button);
+            mouse.ignore_next_release(button);
+
+            // Every button is tracked on its own.
+            let ignored = ignored_releases(&mouse);
+            assert_eq!(ignored.iter().filter(|ignored| **ignored).count(), 1, "{button:?}");
+            for other in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+                if other != button {
+                    assert!(!mouse.take_ignored_release(other), "{other:?} after {button:?}");
+                }
+            }
+
+            // Only the next press or release of the button is affected.
+            assert!(mouse.take_ignored_release(button), "{button:?}");
+            assert!(!mouse.take_ignored_release(button), "{button:?}");
+            assert_eq!(ignored_releases(&mouse), [false; 3]);
+        }
+
+        // The state of all other buttons isn't tracked.
+        for button in [MouseButton::Back, MouseButton::Forward, MouseButton::Other(7)] {
+            let mut mouse = Mouse::default();
+            mouse.ignore_next_release(button);
+            assert!(!mouse.take_ignored_release(button));
+        }
+    }
+
+    /// Terminal with 40 columns and 15 lines of 10 by 20 pixels, without padding.
+    fn pane_size() -> SizeInfo {
+        SizeInfo::new(400., 300., 10., 20., 0., 0., false)
+    }
+
+    fn mouse(x: usize, y: usize) -> Mouse {
+        Mouse { x, y, ..Mouse::default() }
+    }
+
+    #[test]
+    fn mouse_position_of_pane_filling_window_is_unchanged() {
+        let pane = Rect::new(0, 0, 400, 300);
+
+        assert_eq!(mouse(0, 0).position(pane), (0, 0));
+        assert_eq!(mouse(57, 123).position(pane), (57, 123));
+        assert_eq!(mouse(399, 299).position(pane), (399, 299));
+
+        // Positions of a window which was bigger are kept.
+        assert_eq!(mouse(500, 400).position(pane), (500, 400));
+
+        assert_eq!(mouse(57, 123).point(&pane_size(), pane, 0), Point::new(Line(6), Column(5)));
+    }
+
+    #[test]
+    fn mouse_position_is_relative_to_pane() {
+        let pane = Rect::new(400, 300, 400, 300);
+
+        assert_eq!(mouse(400, 300).position(pane), (0, 0));
+        assert_eq!(mouse(457, 423).position(pane), (57, 123));
+        assert_eq!(mouse(799, 599).position(pane), (399, 299));
+
+        // Only the position of the pane matters.
+        assert_eq!(mouse(457, 423).position(Rect::new(400, 300, 1, 1)), (57, 123));
+    }
+
+    #[test]
+    fn mouse_position_outside_of_pane_is_clamped_to_its_origin() {
+        let pane = Rect::new(400, 300, 400, 300);
+
+        assert_eq!(mouse(0, 0).position(pane), (0, 0));
+        assert_eq!(mouse(399, 423).position(pane), (0, 123));
+        assert_eq!(mouse(457, 299).position(pane), (57, 0));
+    }
+
+    #[test]
+    fn mouse_point_is_cell_of_pane() {
+        let size = pane_size();
+
+        // Panes of a window with 800 by 600 pixels.
+        let top_right = Rect::new(400, 0, 400, 300);
+        let bottom_left = Rect::new(0, 300, 400, 300);
+        let bottom_right = Rect::new(400, 300, 400, 300);
+
+        let point = |x, y, pane| mouse(x, y).point(&size, pane, 0);
+
+        assert_eq!(point(400, 0, top_right), Point::new(Line(0), Column(0)));
+        assert_eq!(point(457, 123, top_right), Point::new(Line(6), Column(5)));
+        assert_eq!(point(57, 423, bottom_left), Point::new(Line(6), Column(5)));
+        assert_eq!(point(457, 423, bottom_right), Point::new(Line(6), Column(5)));
+        assert_eq!(point(799, 599, bottom_right), Point::new(Line(14), Column(39)));
+
+        // The closest cell is used for positions outside of the pane.
+        assert_eq!(point(0, 0, bottom_right), Point::new(Line(0), Column(0)));
+        assert_eq!(point(57, 423, bottom_right), Point::new(Line(6), Column(0)));
+        assert_eq!(point(457, 123, bottom_right), Point::new(Line(0), Column(5)));
+    }
+
+    #[test]
+    fn mouse_point_respects_padding_and_scrollback_of_pane() {
+        let size = SizeInfo::new(400., 300., 10., 20., 15., 25., false);
+        let pane = Rect::new(400, 300, 400, 300);
+
+        // The padding is part of the pane.
+        assert_eq!(mouse(400, 300).point(&size, pane, 0), Point::new(Line(0), Column(0)));
+        assert_eq!(mouse(414, 324).point(&size, pane, 0), Point::new(Line(0), Column(0)));
+        assert_eq!(mouse(425, 345).point(&size, pane, 0), Point::new(Line(1), Column(1)));
+        assert_eq!(mouse(799, 599).point(&size, pane, 0), Point::new(Line(11), Column(36)));
+
+        assert_eq!(mouse(425, 345).point(&size, pane, 3), Point::new(Line(-2), Column(1)));
     }
 }

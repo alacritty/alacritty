@@ -87,41 +87,107 @@ keybinding action, or by executing the `alacritty msg create-window` subcommand.
 
 ## Panes
 
-Every window can hold multiple panes, each of them an independent terminal
-running its own shell. Only the active pane is displayed, filling the entire
-window, while the other panes keep running in the background.
+Every window can be split into multiple panes, which are shown side by side.
+Each pane is an independent terminal running its own shell, with its own size
+in columns and lines. All panes keep updating on screen, while only the focused
+pane receives the input of the keyboard.
 
-A new pane is created using <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>d</kbd>
-(<kbd>Command</kbd> <kbd>d</kbd> on macOS) and becomes the active pane. It runs
-the shell from the `terminal.shell` configuration option, even if the window was
-started with a different command using `-e`. On Linux, BSD and macOS it starts
-in the working directory of the active pane's foreground process.
+### Splitting
 
-You can switch to the next pane using <kbd>Ctrl</kbd> <kbd>Shift</kbd>
-<kbd>}</kbd> or <kbd>Ctrl</kbd> <kbd>Tab</kbd> (<kbd>Command</kbd> <kbd>]</kbd>
-on macOS) and to the previous pane using <kbd>Ctrl</kbd> <kbd>Shift</kbd>
-<kbd>{</kbd> or <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Tab</kbd>
-(<kbd>Command</kbd> <kbd>[</kbd> on macOS). Panes are ordered by their creation
-and switching wraps around at both ends. The window title follows the active
-pane and leaving a pane cancels its active search.
+<kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>d</kbd> (<kbd>Command</kbd> <kbd>d</kbd>
+on macOS) splits the focused pane and places a new pane on its right, while
+<kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>e</kbd> (<kbd>Command</kbd>
+<kbd>Shift</kbd> <kbd>d</kbd> on macOS) places the new pane below it.
 
-The active pane is closed using <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>w</kbd>
+A split divides the focused pane in half. The new pane receives the focus and
+runs the shell from the `terminal.shell` configuration option, even if the
+window was started with a different command using `-e`. On Linux, BSD and macOS
+it starts in the working directory of the foreground process of the pane it was
+split from.
+
+A split is refused, so nothing happens, when either half would be smaller than
+10 columns by 3 lines.
+
+The content of a pane which becomes narrower is rewrapped, like it is when the
+window is resized. The font size is shared by all panes of a window.
+
+### Focus
+
+You can focus the next pane using <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>}</kbd>
+or <kbd>Ctrl</kbd> <kbd>Tab</kbd> (<kbd>Command</kbd> <kbd>]</kbd> on macOS)
+and the previous pane using <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>{</kbd> or
+<kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Tab</kbd> (<kbd>Command</kbd>
+<kbd>[</kbd> on macOS). Panes are ordered the way they appear in the window,
+with the panes on the left or at the top of a split coming before the ones on
+its right or at its bottom. Focusing wraps around at both ends.
+
+Keyboard input, IME, the blinking cursor, hints, the search bar and the message
+bar belong to the focused pane, and the window title follows it. All other
+panes show the cursor of an unfocused window, which is hollow unless
+`cursor.unfocused_hollow` is disabled. Leaving a pane or splitting it cancels
+its active search.
+
+The visual bell only flashes the pane which rang it. Only the focused pane of a
+focused window is able to access the clipboard through the `OSC 52` escape
+sequence.
+
+### Pane indicator
+
+While a window has more than one pane, every pane is surrounded by a thin frame.
+The frame of the focused pane uses the `colors.normal.blue` color from the
+configuration, while the frames of all other panes use the background color
+mixed with 25% of the foreground color. The frame is 2 pixels thick, scaled by
+the scale factor of the display, and can't be configured yet.
+
+A window with a single pane has no frame and looks exactly like it does without
+panes.
+
+### Closing
+
+The focused pane is closed using <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>w</kbd>
 (<kbd>Command</kbd> <kbd>Shift</kbd> <kbd>w</kbd> on macOS), which terminates
-its shell. A pane also closes once its shell exits. When the active pane closes,
-the pane before it becomes active, or the pane after it if it was the first one.
+its shell. A pane also closes once its shell exits. The area of a closed pane
+is given back to the neighboring pane it shared its split with, or to the panes
+this neighbor has been split into since. If the closed pane was focused, the
+focus moves to a pane in that area.
+
 The window closes together with its last pane, while the `Quit` keybinding
 action and closing the window always close all of its panes. With the `--hold`
-flag, a pane stays open after its shell has exited until it is closed manually.
+flag, a pane stays open after its shell has exited until it is closed using the
+`ClosePane` keybinding action.
 
-Only the active pane of a focused window is able to access the clipboard through
-the `OSC 52` escape sequence and the bell of a background pane doesn't trigger
-the visual bell.
+### Mouse
 
-The corresponding keybinding actions are `CreateNewPane`, `FocusNextPane`,
-`FocusPreviousPane` and `ClosePane`. Their default bindings are active in every
-mode, including vi mode and search, so these key combinations aren't sent to the
-application running in the terminal. To pass one of them on to the application
-again, bind it to the `ReceiveChar` action:
+The mouse only works in the focused pane for now. Clicks, selection, scrolling
+and mouse reporting act on the focused pane, while the pointer does nothing
+above another pane or a frame, other than continuing a selection which was
+started in the focused pane. The focus can't be changed with the mouse yet, so
+the keyboard has to be used for it. As long as the pointer hasn't been moved
+above the window, the mouse wheel scrolls the focused pane.
+
+A mouse button which is held while the focus changes, or while the focused pane
+is split, closed or resized by another pane closing, is released at that
+moment. A selection which was being dragged is finished and copied as if the
+button had been let go, and the actual release of the button is ignored. The
+selection is not copied when the shell of a pane exiting has caused the change.
+
+### Limitations
+
+Panes are part of the Alacritty process, so they can't be detached and
+reattached like the sessions of tmux. They also aren't available while
+recording a ref test using `--ref-test`.
+
+### Key bindings
+
+The corresponding keybinding actions are `SplitRight`, `SplitDown`,
+`FocusNextPane`, `FocusPreviousPane` and `ClosePane`. The `CreateNewPane`
+action splits the focused pane along its longer side and has no default binding.
+
+The default bindings are active in every mode, including vi mode and search.
+Since these key combinations are handled by Alacritty, they aren't sent to the
+application running in the terminal. They can be changed or disabled like any
+other binding. To pass one of them on to the application again, bind it to the
+`ReceiveChar` action:
 
 ```toml
 [[keyboard.bindings]]

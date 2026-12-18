@@ -12,9 +12,10 @@ use alacritty_terminal::term::cell::Flags;
 use crate::display::SizeInfo;
 use crate::display::color::Rgb;
 use crate::display::content::RenderableCell;
+use crate::gl;
 use crate::gl::types::*;
 use crate::renderer::shader::{ShaderError, ShaderProgram, ShaderVersion};
-use crate::{gl, renderer};
+use crate::renderer::{self, RenderOffset};
 
 #[derive(Debug, Copy, Clone)]
 pub struct RenderRect {
@@ -317,7 +318,16 @@ impl RectRenderer {
         Ok(Self { vao, vbo, programs, vertices: Default::default() })
     }
 
-    pub fn draw(&mut self, size_info: &SizeInfo, metrics: &Metrics, rects: Vec<RenderRect>) {
+    /// Draw rectangles of a terminal.
+    ///
+    /// The viewport must be the entire terminal with its padding, which is placed at `offset`.
+    pub fn draw(
+        &mut self,
+        size_info: &SizeInfo,
+        metrics: &Metrics,
+        rects: Vec<RenderRect>,
+        offset: RenderOffset,
+    ) {
         unsafe {
             // Bind VAO to enable vertex attribute slots.
             gl::BindVertexArray(self.vao);
@@ -346,7 +356,7 @@ impl RectRenderer {
 
                 let program = &self.programs[rect_kind as usize];
                 gl::UseProgram(program.id());
-                program.update_uniforms(size_info, metrics);
+                program.update_uniforms(size_info, metrics, offset);
 
                 // Upload accumulated undercurl vertices.
                 gl::BufferData(
@@ -461,13 +471,11 @@ impl RectShaderProgram {
         self.program.id()
     }
 
-    pub fn update_uniforms(&self, size_info: &SizeInfo, metrics: &Metrics) {
+    pub fn update_uniforms(&self, size_info: &SizeInfo, metrics: &Metrics, offset: RenderOffset) {
         let position = (0.5 * metrics.descent).abs();
         let underline_position = metrics.descent.abs() - metrics.underline_position.abs();
 
-        let viewport_height = size_info.height() - size_info.padding_y();
-        let padding_y = viewport_height
-            - (viewport_height / size_info.cell_height()).floor() * size_info.cell_height();
+        let (padding_x, padding_y) = grid_origin(size_info, offset);
 
         unsafe {
             if let Some(u_cell_width) = self.u_cell_width {
@@ -480,7 +488,7 @@ impl RectShaderProgram {
                 gl::Uniform1f(u_padding_y, padding_y);
             }
             if let Some(u_padding_x) = self.u_padding_x {
-                gl::Uniform1f(u_padding_x, size_info.padding_x());
+                gl::Uniform1f(u_padding_x, padding_x);
             }
             if let Some(u_underline_position) = self.u_underline_position {
                 gl::Uniform1f(u_underline_position, underline_position);
@@ -492,5 +500,50 @@ impl RectShaderProgram {
                 gl::Uniform1f(u_undercurl_position, position);
             }
         }
+    }
+}
+
+/// Position the cells of a terminal are aligned to.
+///
+/// This is the distance of the leftmost column from the left side of the window and the one of
+/// the bottommost possible line from the bottom of the window, since these are the coordinates
+/// the fragment shaders are using.
+fn grid_origin(size_info: &SizeInfo, offset: RenderOffset) -> (f32, f32) {
+    let viewport_height = size_info.height() - size_info.padding_y();
+    let padding_y = viewport_height
+        - (viewport_height / size_info.cell_height()).floor() * size_info.cell_height();
+
+    (offset.x as f32 + size_info.padding_x(), offset.y as f32 + padding_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_origin_of_pane_filling_window_is_unchanged() {
+        let offset = RenderOffset::default();
+
+        // These are the uniforms of a window without panes.
+        let size_info = SizeInfo::new(800., 600., 9., 18., 5., 3., false);
+        assert_eq!(grid_origin(&size_info, offset), (5., 3.));
+
+        // The cells don't always end at the padding.
+        let size_info = SizeInfo::new(800., 610., 9., 18., 5., 3., false);
+        assert_eq!(grid_origin(&size_info, offset), (5., 13.));
+
+        let size_info = SizeInfo::new(803., 601., 9., 18., 5., 3., true);
+        assert_eq!((size_info.padding_x(), size_info.padding_y()), (5., 3.));
+        assert_eq!(grid_origin(&size_info, offset), (5., 4.));
+    }
+
+    #[test]
+    fn grid_origin_follows_offset_of_pane() {
+        let size_info = SizeInfo::new(400., 310., 9., 18., 5., 3., false);
+
+        assert_eq!(grid_origin(&size_info, RenderOffset { x: 0, y: 0 }), (5., 1.));
+        assert_eq!(grid_origin(&size_info, RenderOffset { x: 400, y: 0 }), (405., 1.));
+        assert_eq!(grid_origin(&size_info, RenderOffset { x: 0, y: 290 }), (5., 291.));
+        assert_eq!(grid_origin(&size_info, RenderOffset { x: 402, y: 292 }), (407., 293.));
     }
 }

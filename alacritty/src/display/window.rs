@@ -45,6 +45,7 @@ use crate::cli::WindowOptions;
 use crate::config::UiConfig;
 use crate::config::window::{Decorations, Identity, WindowConfig};
 use crate::display::SizeInfo;
+use crate::layout::Rect;
 
 /// Window icon for `_NET_WM_ICON` property.
 #[cfg(all(feature = "x11", not(any(target_os = "macos", windows))))]
@@ -447,13 +448,14 @@ impl Window {
     }
 
     /// Adjust the IME editor position according to the new location of the cursor.
-    pub fn update_ime_position(&self, point: Point<usize>, size: &SizeInfo) {
+    ///
+    /// The cursor is the one of the terminal displayed by `pane`, which is the pane's rectangle
+    /// inside of the window.
+    pub fn update_ime_position(&self, point: Point<usize>, size: &SizeInfo, pane: Rect) {
         // NOTE: X11 doesn't support cursor area, so we need to offset manually to not obscure
         // the text.
         let offset = if self.is_x11 { 1 } else { 0 };
-        let nspot_x = f64::from(size.padding_x() + point.column.0 as f32 * size.cell_width());
-        let nspot_y =
-            f64::from(size.padding_y() + (point.line + offset) as f32 * size.cell_height());
+        let (nspot_x, nspot_y) = ime_cursor_position(point, offset, size, pane);
 
         // NOTE: some compositors don't like excluding too much and try to render popup at the
         // bottom right corner of the provided area, so exclude just the full-width char to not
@@ -534,4 +536,59 @@ fn use_srgb_color_space(window: &WinitWindow) {
     };
 
     view.window().unwrap().setColorSpace(Some(&NSColorSpace::sRGBColorSpace()));
+}
+
+/// Position of the IME editor for a cursor, in the pixels of the window.
+///
+/// The cursor is the one of the terminal displayed by `pane`, with the editor being placed
+/// `line_offset` lines below it.
+fn ime_cursor_position(
+    point: Point<usize>,
+    line_offset: usize,
+    size: &SizeInfo,
+    pane: Rect,
+) -> (f64, f64) {
+    let nspot_x = f64::from(size.padding_x() + point.column.0 as f32 * size.cell_width());
+    let nspot_y =
+        f64::from(size.padding_y() + (point.line + line_offset) as f32 * size.cell_height());
+
+    (f64::from(pane.x) + nspot_x, f64::from(pane.y) + nspot_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use alacritty_terminal::index::Column;
+
+    /// Terminal with cells of 10 by 20 pixels and a padding of 5 by 3 pixels.
+    fn size_info() -> SizeInfo {
+        SizeInfo::new(400., 300., 10., 20., 5., 3., false)
+    }
+
+    #[test]
+    fn ime_position_of_pane_filling_window_is_unchanged() {
+        let pane = Rect::new(0, 0, 400, 300);
+        let size = size_info();
+
+        assert_eq!(ime_cursor_position(Point::new(0, Column(0)), 0, &size, pane), (5., 3.));
+        assert_eq!(ime_cursor_position(Point::new(2, Column(7)), 0, &size, pane), (75., 43.));
+
+        // The editor is placed below the cursor on X11.
+        assert_eq!(ime_cursor_position(Point::new(2, Column(7)), 1, &size, pane), (75., 63.));
+    }
+
+    #[test]
+    fn ime_position_follows_pane() {
+        let pane = Rect::new(400, 300, 400, 300);
+        let size = size_info();
+
+        assert_eq!(ime_cursor_position(Point::new(0, Column(0)), 0, &size, pane), (405., 303.));
+        assert_eq!(ime_cursor_position(Point::new(2, Column(7)), 0, &size, pane), (475., 343.));
+        assert_eq!(ime_cursor_position(Point::new(2, Column(7)), 1, &size, pane), (475., 363.));
+
+        // Only the position of the pane matters.
+        let pane = Rect::new(400, 0, 1, 1);
+        assert_eq!(ime_cursor_position(Point::new(2, Column(7)), 0, &size, pane), (475., 43.));
+    }
 }

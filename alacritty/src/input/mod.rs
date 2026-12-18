@@ -43,10 +43,11 @@ use crate::config::{
 };
 use crate::display::hint::HintMatch;
 use crate::display::window::{ImeInhibitor, Window};
-use crate::display::{Display, SizeInfo};
+use crate::display::{Display, PaneView, SizeInfo};
 use crate::event::{
     ClickState, Event, EventType, InlineSearchState, Mouse, TouchPurpose, TouchZoom,
 };
+use crate::layout::{Rect, SplitDirection};
 use crate::message_bar::{self, Message};
 use crate::pane::{PaneId, PaneOp};
 use crate::scheduler::{Scheduler, TimerId, Topic};
@@ -80,6 +81,32 @@ pub fn focus_report(mode: TermMode, is_focused: bool) -> Option<&'static [u8]> {
     Some(if is_focused { b"\x1b[I" } else { b"\x1b[O" })
 }
 
+/// Convert a position in the pixels of a window to the ones of a pane.
+///
+/// The position is relative to the top-left corner of `pane`, which is the pane's rectangle
+/// inside of the window, so it is negative to the left of the pane and above it.
+fn window_to_pane(x: i32, y: i32, pane: Rect) -> (i32, i32) {
+    let to_pane = |position: i32, origin: u32| {
+        position.saturating_sub(i32::try_from(origin).unwrap_or(i32::MAX))
+    };
+
+    (to_pane(x, pane.x), to_pane(y, pane.y))
+}
+
+/// Convert a position in the pixels of a pane to the ones of its window.
+fn pane_to_window(x: usize, y: usize, pane: Rect) -> (usize, usize) {
+    (x.saturating_add(pane.x as usize), y.saturating_add(pane.y as usize))
+}
+
+/// Check if a position in the pixels of a window is inside of a pane.
+fn pane_contains(pane: Rect, x: i32, y: i32) -> bool {
+    match (u32::try_from(x), u32::try_from(y)) {
+        (Ok(x), Ok(y)) => pane.contains(x, y),
+        // Positions to the left of the window or above it are outside of every pane.
+        _ => false,
+    }
+}
+
 /// Processes input from winit.
 ///
 /// An escape sequence may be emitted in case specific keys or key combinations
@@ -109,6 +136,24 @@ pub trait ActionContext<T: EventListener> {
     fn scroll(&mut self, _scroll: Scroll) {}
     fn window(&mut self) -> &mut Window;
     fn display(&mut self) -> &mut Display;
+    fn view(&mut self) -> &mut PaneView;
+
+    /// Rectangle of the pane inside of its window.
+    fn pane_rect(&self) -> Rect;
+
+    /// Check if the window is split into more than one pane.
+    fn is_split(&self) -> bool;
+
+    /// Change the mouse cursor of the window.
+    fn set_mouse_cursor(&mut self, _cursor: CursorIcon) {}
+
+    /// Hint highlighted by the mouse.
+    fn highlighted_hint(&self) -> Option<&HintMatch> {
+        None
+    }
+
+    /// Stop scrolling the viewport for a selection which is dragged beyond it.
+    fn stop_selection_scrolling(&mut self);
     fn terminal(&self) -> &Term<T>;
     fn terminal_mut(&mut self) -> &mut Term<T>;
     fn spawn_new_instance(&mut self) {}
@@ -215,12 +260,12 @@ impl<T: EventListener> Execute<T> for Action {
                 Self::toggle_selection(ctx, SelectionType::Semantic);
             },
             Action::Vi(ViAction::Open) => {
-                let hint = ctx.display().vi_highlighted_hint.take();
+                let hint = ctx.view().vi_highlighted_hint.take();
                 if let Some(hint) = &hint {
                     ctx.mouse_mut().block_hint_launcher = false;
                     ctx.trigger_hint(hint);
                 }
-                ctx.display().vi_highlighted_hint = hint;
+                ctx.view().vi_highlighted_hint = hint;
             },
             Action::Vi(ViAction::SearchNext) => {
                 ctx.on_typing_start();
@@ -417,6 +462,8 @@ impl<T: EventListener> Execute<T> for Action {
             Action::CreateNewWindow => ctx.create_new_window(),
             Action::SpawnNewInstance => ctx.spawn_new_instance(),
             Action::CreateNewPane => ctx.queue_pane_op(PaneOp::Create),
+            Action::SplitRight => ctx.queue_pane_op(PaneOp::Split(SplitDirection::Right)),
+            Action::SplitDown => ctx.queue_pane_op(PaneOp::Split(SplitDirection::Down)),
             Action::FocusNextPane => ctx.queue_pane_op(PaneOp::FocusNext),
             Action::FocusPreviousPane => ctx.queue_pane_op(PaneOp::FocusPrevious),
             Action::ClosePane => {
@@ -467,30 +514,55 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         Self { ctx, _phantom: Default::default() }
     }
 
-    #[inline]
-    pub fn mouse_moved(&mut self, position: PhysicalPosition<f64>) {
-        let size_info = self.ctx.size_info();
-
-        let (x, y) = position.into();
-
-        let lmb_pressed = self.ctx.mouse().left_button_state == ElementState::Pressed;
-        let rmb_pressed = self.ctx.mouse().right_button_state == ElementState::Pressed;
-        if !self.ctx.selection_is_empty() && (lmb_pressed || rmb_pressed) {
-            self.update_selection_scrolling(y);
+    /// Check if the pointer is above the pane.
+    ///
+    /// The frames around the panes of a split window and all of its other panes don't belong to
+    /// the pane, so its terminal must not see any input of the pointer there. The pane of a
+    /// window which isn't split receives all input of the pointer, like a window without panes.
+    fn pointer_inside_pane(&self) -> bool {
+        if !self.ctx.is_split() {
+            return true;
         }
 
+        let pane = self.ctx.pane_rect();
+        self.ctx.mouse().pointer.is_some_and(|(x, y)| pane_contains(pane, x, y))
+    }
+
+    /// Check if any of the mouse buttons with a known state is held.
+    fn mouse_button_pressed(&self) -> bool {
+        let mouse = self.ctx.mouse();
+        mouse.left_button_state == ElementState::Pressed
+            || mouse.middle_button_state == ElementState::Pressed
+            || mouse.right_button_state == ElementState::Pressed
+    }
+
+    /// Update the position of the mouse inside of the pane.
+    ///
+    /// The position is the one of the pointer in the pixels of the window, which is clamped to
+    /// the pane.
+    ///
+    /// Returns `None` if nothing has changed for the terminal, or whether the mouse is above a
+    /// different cell otherwise.
+    fn update_mouse_position(&mut self, x: i32, y: i32) -> Option<bool> {
+        let size_info = self.ctx.size_info();
+        let pane = self.ctx.pane_rect();
+
+        // The terminal only knows about positions inside of its pane.
+        let (x, y) = window_to_pane(x, y, pane);
+
         let display_offset = self.ctx.terminal().grid().display_offset();
-        let old_point = self.ctx.mouse().point(&size_info, display_offset);
+        let old_point = self.ctx.mouse().point(&size_info, pane, display_offset);
 
         let x = x.clamp(0, size_info.width() as i32 - 1) as usize;
         let y = y.clamp(0, size_info.height() as i32 - 1) as usize;
-        self.ctx.mouse_mut().x = x;
-        self.ctx.mouse_mut().y = y;
+        let (window_x, window_y) = pane_to_window(x, y, pane);
+        self.ctx.mouse_mut().x = window_x;
+        self.ctx.mouse_mut().y = window_y;
 
         let inside_text_area = size_info.contains_point(x, y);
         let cell_side = self.cell_side(x);
 
-        let point = self.ctx.mouse().point(&size_info, display_offset);
+        let point = self.ctx.mouse().point(&size_info, pane, display_offset);
         let cell_changed = old_point != point;
 
         // If the mouse hasn't changed cells, do nothing.
@@ -498,15 +570,142 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
             && self.ctx.mouse().cell_side == cell_side
             && self.ctx.mouse().inside_text_area == inside_text_area
         {
-            return;
+            return None;
         }
 
         self.ctx.mouse_mut().inside_text_area = inside_text_area;
         self.ctx.mouse_mut().cell_side = cell_side;
 
+        Some(cell_changed)
+    }
+
+    /// Update the position of the mouse to the last known position of the pointer.
+    ///
+    /// The pointer doesn't have to move for being above a different pane or cell, since panes
+    /// are moved, resized and activated with the keyboard.
+    fn sync_mouse_position(&mut self) {
+        if let Some((x, y)) = self.ctx.mouse().pointer {
+            self.update_mouse_position(x, y);
+        }
+    }
+
+    /// Update the mouse of a pane which has just become the active one, or was moved or resized.
+    ///
+    /// The pointer hasn't moved, but it is above a different cell or terminal now.
+    pub fn sync_pointer(&mut self) {
+        if self.pointer_inside_pane() {
+            self.sync_mouse_position();
+        }
+
+        self.reset_mouse_cursor();
+    }
+
+    /// Release all buttons held above the pane.
+    ///
+    /// This must be called before the pane stops receiving the input of the mouse or its cells
+    /// are moved. The terminal is told about the releases, so no button stays held for its
+    /// application. The releases of the user are ignored once they arrive, whichever pane is
+    /// the active one by then.
+    ///
+    /// Other than the release of a button by the user, this never launches a hint. The
+    /// selection of a drag is only copied if `copy_selection` is set.
+    pub fn release_mouse_buttons(&mut self, copy_selection: bool) {
+        let mouse = self.ctx.mouse_mut();
+        let release = |state: &mut ElementState| {
+            mem::replace(state, ElementState::Released) == ElementState::Pressed
+        };
+        let buttons = [
+            (MouseButton::Left, 0, release(&mut mouse.left_button_state)),
+            (MouseButton::Middle, 1, release(&mut mouse.middle_button_state)),
+            (MouseButton::Right, 2, release(&mut mouse.right_button_state)),
+        ];
+
+        if buttons.iter().all(|(.., held)| !held) {
+            return;
+        }
+
+        // The buttons are still held by the user, whose releases have been handled with this.
+        for (button, ..) in buttons.iter().filter(|(.., held)| *held) {
+            self.ctx.mouse_mut().ignore_next_release(*button);
+        }
+
+        // A release the user didn't make must never launch a hint.
+        self.ctx.mouse_mut().block_hint_launcher = true;
+
+        // The viewport isn't scrolled for a drag which has ended.
+        self.ctx.stop_selection_scrolling();
+
+        // Report the releases to applications tracking the mouse, but only for a press which
+        // was reported to them. The last press was reported if it didn't count as a click.
+        //
+        // The modifiers are the ones of the key binding the buttons are released for, so Shift
+        // isn't a request for selecting text like it is for the buttons of the user.
+        let reported = self.ctx.mouse().click_state == ClickState::None;
+        if reported && self.ctx.mouse_mode() {
+            for (_, code, _) in buttons.into_iter().filter(|(.., held)| *held) {
+                self.mouse_report(code, ElementState::Released);
+            }
+            return;
+        }
+
+        // Copy the selection like the release of the button which was dragging it.
+        let selects = |button| matches!(button, MouseButton::Left | MouseButton::Right);
+        if copy_selection && buttons.iter().any(|(button, _, held)| *held && selects(*button)) {
+            self.ctx.copy_selection(ClipboardType::Selection);
+        }
+    }
+
+    /// Stop tracking the pointer once it has left the pane without any button being held.
+    fn pointer_left_pane(&mut self) {
+        self.ctx.mouse_mut().inside_text_area = false;
+
+        // Remove the highlight of the hint below the pointer.
+        self.ctx.mouse_mut().hint_highlight_dirty = true;
+
+        let mouse_state = self.cursor_state();
+        self.ctx.set_mouse_cursor(mouse_state);
+    }
+
+    #[inline]
+    pub fn mouse_moved(&mut self, position: PhysicalPosition<f64>) {
+        let pane = self.ctx.pane_rect();
+        let (x, y) = position.into();
+
+        let was_inside_pane = self.pointer_inside_pane();
+        self.ctx.mouse_mut().pointer = Some((x, y));
+
+        // Outside of the pane, only the motion of drags which were started inside of it is
+        // handled.
+        if !self.pointer_inside_pane() && !self.mouse_button_pressed() {
+            if was_inside_pane {
+                self.pointer_left_pane();
+            }
+            return;
+        }
+
+        let lmb_pressed = self.ctx.mouse().left_button_state == ElementState::Pressed;
+        let rmb_pressed = self.ctx.mouse().right_button_state == ElementState::Pressed;
+        if !self.ctx.selection_is_empty() && (lmb_pressed || rmb_pressed) {
+            // The scrolling depends on the position relative to the top of the pane.
+            let (_, pane_y) = window_to_pane(x, y, pane);
+            self.update_selection_scrolling(pane_y);
+        }
+
+        let cell_changed = match self.update_mouse_position(x, y) {
+            Some(cell_changed) => cell_changed,
+            // Always handle the motion of a pointer returning to the pane.
+            None if !was_inside_pane => false,
+            None => return,
+        };
+
+        let size_info = self.ctx.size_info();
+        let display_offset = self.ctx.terminal().grid().display_offset();
+        let point = self.ctx.mouse().point(&size_info, pane, display_offset);
+        let cell_side = self.ctx.mouse().cell_side;
+
         // Update mouse state and check for URL change.
         let mouse_state = self.cursor_state();
-        self.ctx.window().set_mouse_cursor(mouse_state);
+        self.ctx.set_mouse_cursor(mouse_state);
 
         // Prompt hint highlight update.
         self.ctx.mouse_mut().hint_highlight_dirty = true;
@@ -533,7 +732,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         }
     }
 
-    /// Check which side of a cell an X coordinate lies on.
+    /// Check which side of a cell an X coordinate of the pane lies on.
     fn cell_side(&self, x: usize) -> Side {
         let size_info = self.ctx.size_info();
 
@@ -557,7 +756,8 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 
     fn mouse_report(&mut self, button: u8, state: ElementState) {
         let display_offset = self.ctx.terminal().grid().display_offset();
-        let point = self.ctx.mouse().point(&self.ctx.size_info(), display_offset);
+        let pane = self.ctx.pane_rect();
+        let point = self.ctx.mouse().point(&self.ctx.size_info(), pane, display_offset);
 
         // Assure the mouse point is not in the scrollback.
         if point.line < 0 {
@@ -665,7 +865,8 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 
             // Load mouse point, treating message bar and padding as the closest cell.
             let display_offset = self.ctx.terminal().grid().display_offset();
-            let point = self.ctx.mouse().point(&self.ctx.size_info(), display_offset);
+            let pane = self.ctx.pane_rect();
+            let point = self.ctx.mouse().point(&self.ctx.size_info(), pane, display_offset);
 
             if let MouseButton::Left = button {
                 self.on_left_click(point)
@@ -742,6 +943,20 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
     }
 
     pub fn mouse_wheel_input(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
+        // The wheel only scrolls the terminal below the pointer. While the position of the
+        // pointer is unknown, it scrolls the terminal of the active pane like it does in a
+        // window which isn't split.
+        let pointer_known = self.ctx.mouse().pointer.is_some();
+        if pointer_known && !self.pointer_inside_pane() {
+            return;
+        }
+
+        // Scroll at the position of the pointer, which might have been moved while it wasn't
+        // above the pane. This is never the case for a window which isn't split.
+        if self.ctx.is_split() {
+            self.sync_mouse_position();
+        }
+
         let multiplier = self.ctx.config().scrolling.multiplier;
         match delta {
             MouseScrollDelta::LineDelta(columns, lines) => {
@@ -863,6 +1078,14 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 
     /// Handle beginning of touch input.
     pub fn on_touch_start(&mut self, touch: TouchEvent) {
+        // Touches outside of the pane aren't meant for its terminal, so they invalidate the
+        // entire gesture instead of becoming a part of it.
+        let (x, y) = touch.location.into();
+        if self.ctx.is_split() && !pane_contains(self.ctx.pane_rect(), x, y) {
+            self.ctx.touch_purpose().invalidate(Some(touch.id));
+            return;
+        }
+
         // Inhibit IME on touch while not focused, forcing a touch tap while focused to enable IME.
         if !self.ctx.terminal().is_focused {
             self.ctx.window().set_ime_inhibitor(ImeInhibitor::TOUCH, true);
@@ -986,7 +1209,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
     #[inline]
     pub fn reset_mouse_cursor(&mut self) {
         let mouse_state = self.cursor_state();
-        self.ctx.window().set_mouse_cursor(mouse_state);
+        self.ctx.set_mouse_cursor(mouse_state);
     }
 
     /// Modifier state change.
@@ -998,10 +1221,65 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 
         // Update mouse state and check for URL change.
         let mouse_state = self.cursor_state();
-        self.ctx.window().set_mouse_cursor(mouse_state);
+        self.ctx.set_mouse_cursor(mouse_state);
+    }
+
+    /// Check if the press or release of a mouse button is meant for the pane.
+    fn accepts_mouse_button(&mut self, state: ElementState, button: MouseButton) -> bool {
+        // The release of a button which was released for a pane already or whose press was
+        // ignored is ignored as well, whichever pane is the active one by now and even if the
+        // window isn't split anymore. Every press starts over, so a release which has never
+        // arrived is forgotten.
+        let release_ignored = self.ctx.mouse_mut().take_ignored_release(button);
+        if release_ignored && state == ElementState::Released {
+            return false;
+        }
+
+        // The pane of a window which isn't split receives all buttons, like a window without
+        // panes.
+        if !self.ctx.is_split() {
+            return true;
+        }
+
+        let mouse = self.ctx.mouse();
+        let button_state = match button {
+            MouseButton::Left => mouse.left_button_state,
+            MouseButton::Middle => mouse.middle_button_state,
+            MouseButton::Right => mouse.right_button_state,
+            // The state of all other buttons isn't tracked.
+            _ => return self.pointer_inside_pane(),
+        };
+
+        match state {
+            ElementState::Pressed => {
+                let inside_pane = self.pointer_inside_pane();
+
+                // The release of a press which is ignored isn't meant for any pane either,
+                // even if the window isn't split anymore once it arrives.
+                if !inside_pane {
+                    self.ctx.mouse_mut().ignore_next_release(button);
+                }
+
+                inside_pane
+            },
+            // A button is released wherever the pointer is, but only for the pane which has
+            // seen its press. This ignores every release without a press.
+            ElementState::Released => button_state == ElementState::Pressed,
+        }
     }
 
     pub fn mouse_input(&mut self, state: ElementState, button: MouseButton) {
+        // Ignore buttons which are pressed above the frame of the pane or a different pane.
+        if !self.accepts_mouse_button(state, button) {
+            return;
+        }
+
+        // Press the button at the position of the pointer, which might have been moved while
+        // it wasn't above the pane. This is never the case for a window which isn't split.
+        if state == ElementState::Pressed && self.ctx.is_split() {
+            self.sync_mouse_position();
+        }
+
         match button {
             MouseButton::Left => self.ctx.mouse_mut().left_button_state = state,
             MouseButton::Middle => self.ctx.mouse_mut().middle_button_state = state,
@@ -1035,7 +1313,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
                 },
             };
 
-            self.ctx.window().set_mouse_cursor(new_icon);
+            self.ctx.set_mouse_cursor(new_icon);
         } else {
             match state {
                 ElementState::Pressed => {
@@ -1045,6 +1323,15 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
                 },
                 ElementState::Released => self.on_mouse_release(button),
             }
+        }
+
+        // A drag which has ended above the frame of the pane or a different pane leaves the
+        // pointer outside of the pane.
+        if state == ElementState::Released
+            && !self.pointer_inside_pane()
+            && !self.mouse_button_pressed()
+        {
+            self.pointer_left_pane();
         }
     }
 
@@ -1093,13 +1380,14 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         let terminal_end = size.padding_y() as usize
             + size.cell_height() as usize * (size.screen_lines() + search_height);
 
-        let mouse = self.ctx.mouse();
+        let pane = self.ctx.pane_rect();
+        let (_, mouse_y) = self.ctx.mouse().position(pane);
         let display_offset = self.ctx.terminal().grid().display_offset();
-        let point = self.ctx.mouse().point(&self.ctx.size_info(), display_offset);
+        let point = self.ctx.mouse().point(&self.ctx.size_info(), pane, display_offset);
 
-        if self.ctx.message().is_none() || (mouse.y <= terminal_end) {
+        if self.ctx.message().is_none() || (mouse_y <= terminal_end) {
             None
-        } else if mouse.y <= terminal_end + size.cell_height() as usize
+        } else if mouse_y <= terminal_end + size.cell_height() as usize
             && point.column + message_bar::CLOSE_BUTTON_TEXT.len() >= size.columns()
         {
             Some(CursorIcon::Pointer)
@@ -1110,8 +1398,14 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 
     /// Icon state of the cursor.
     fn cursor_state(&mut self) -> CursorIcon {
+        // The mouse cursor of the terminal is only shown above its pane.
+        if !self.pointer_inside_pane() {
+            return CursorIcon::Default;
+        }
+
         let display_offset = self.ctx.terminal().grid().display_offset();
-        let point = self.ctx.mouse().point(&self.ctx.size_info(), display_offset);
+        let pane = self.ctx.pane_rect();
+        let point = self.ctx.mouse().point(&self.ctx.size_info(), pane, display_offset);
         let hyperlink = self.ctx.terminal().grid()[point].hyperlink();
 
         // Function to check if mouse is on top of a hint.
@@ -1119,7 +1413,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 
         if let Some(mouse_state) = self.message_bar_cursor_state() {
             mouse_state
-        } else if self.ctx.display().highlighted_hint.as_ref().is_some_and(hint_highlighted) {
+        } else if self.ctx.highlighted_hint().is_some_and(hint_highlighted) {
             CursorIcon::Pointer
         } else if !self.ctx.modifiers().state().shift_key() && self.ctx.mouse_mode() {
             CursorIcon::Default
@@ -1128,7 +1422,9 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         }
     }
 
-    /// Handle automatic scrolling when selecting above/below the window.
+    /// Handle automatic scrolling when selecting above/below the pane.
+    ///
+    /// The position of the mouse is relative to the top of the pane.
     fn update_selection_scrolling(&mut self, mouse_y: i32) {
         let scale_factor = self.ctx.window().scale_factor;
         let size = self.ctx.size_info();
@@ -1170,14 +1466,17 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 mod tests {
     use super::*;
 
+    use std::cell::RefCell;
+
     use winit::event::{DeviceId, Event as WinitEvent, WindowEvent};
     use winit::keyboard::Key;
     use winit::window::WindowId;
 
     use alacritty_terminal::event::Event as TerminalEvent;
+    use alacritty_terminal::index::Line;
 
     use crate::config::Binding;
-    use crate::message_bar::MessageBuffer;
+    use crate::message_bar::{MessageBuffer, MessageType};
 
     const KEY: Key<&'static str> = Key::Character("0");
 
@@ -1196,6 +1495,27 @@ mod tests {
         pane_id: PaneId,
         pane_ops: Vec<PaneOp>,
         close_window_requests: usize,
+
+        /// Rectangle of the pane inside of its window.
+        pane_rect: Rect,
+
+        /// Whether the window has more than one pane.
+        is_split: bool,
+
+        /// Mouse cursor set last.
+        mouse_cursor: Option<CursorIcon>,
+
+        /// Everything written to the PTY.
+        pty_writes: RefCell<Vec<u8>>,
+
+        /// Purpose of the current touch input.
+        touch: TouchPurpose,
+
+        /// Clipboards the selection was copied to.
+        copied_selections: Vec<ClipboardType>,
+
+        /// Number of requests for stopping the scrolling of a selection.
+        selection_scrolling_stops: usize,
     }
 
     impl<T: EventListener> super::ActionContext<T> for ActionContext<'_, T> {
@@ -1228,6 +1548,10 @@ mod tests {
             self.terminal
         }
 
+        fn write_to_pty<B: Into<Cow<'static, [u8]>>>(&self, data: B) {
+            self.pty_writes.borrow_mut().extend_from_slice(&data.into());
+        }
+
         fn size_info(&self) -> SizeInfo {
             *self.size_info
         }
@@ -1253,7 +1577,7 @@ mod tests {
         }
 
         fn mouse_mode(&self) -> bool {
-            false
+            self.terminal.mode().intersects(TermMode::MOUSE_MODE)
         }
 
         #[inline]
@@ -1268,7 +1592,7 @@ mod tests {
 
         #[inline]
         fn touch_purpose(&mut self) -> &mut TouchPurpose {
-            unimplemented!();
+            &mut self.touch
         }
 
         fn modifiers(&mut self) -> &mut Modifiers {
@@ -1281,6 +1605,30 @@ mod tests {
 
         fn display(&mut self) -> &mut Display {
             unimplemented!();
+        }
+
+        fn view(&mut self) -> &mut PaneView {
+            unimplemented!();
+        }
+
+        fn pane_rect(&self) -> Rect {
+            self.pane_rect
+        }
+
+        fn is_split(&self) -> bool {
+            self.is_split
+        }
+
+        fn set_mouse_cursor(&mut self, cursor: CursorIcon) {
+            self.mouse_cursor = Some(cursor);
+        }
+
+        fn stop_selection_scrolling(&mut self) {
+            self.selection_scrolling_stops += 1;
+        }
+
+        fn copy_selection(&mut self, ty: ClipboardType) {
+            self.copied_selections.push(ty);
         }
 
         fn pop_message(&mut self) {
@@ -1360,6 +1708,13 @@ mod tests {
                     pane_id: PaneId::next(),
                     pane_ops: Vec::new(),
                     close_window_requests: 0,
+                    pane_rect: Rect::default(),
+                    is_split: false,
+                    mouse_cursor: None,
+                    pty_writes: Default::default(),
+                    touch: Default::default(),
+                    copied_selections: Vec::new(),
+                    selection_scrolling_stops: 0,
                 };
 
                 let mut processor = Processor::new(context);
@@ -1380,6 +1735,1122 @@ mod tests {
                 assert_eq!(processor.ctx.mouse.click_state, $end_state);
             }
         }
+    }
+
+    #[test]
+    fn positions_of_pane_filling_window_are_unchanged() {
+        let pane = Rect::new(0, 0, 800, 600);
+
+        for (x, y) in [(0, 0), (57, 123), (799, 599), (-10, -20), (900, 700)] {
+            assert_eq!(window_to_pane(x, y, pane), (x, y));
+        }
+
+        for (x, y) in [(0, 0), (57, 123), (799, 599)] {
+            assert_eq!(pane_to_window(x, y, pane), (x, y));
+        }
+    }
+
+    #[test]
+    fn window_positions_are_relative_to_pane() {
+        let pane = Rect::new(400, 300, 400, 300);
+
+        assert_eq!(window_to_pane(400, 300, pane), (0, 0));
+        assert_eq!(window_to_pane(457, 423, pane), (57, 123));
+        assert_eq!(window_to_pane(799, 599, pane), (399, 299));
+
+        // Positions outside of the pane are kept, for scrolling while selecting beyond it.
+        assert_eq!(window_to_pane(0, 0, pane), (-400, -300));
+        assert_eq!(window_to_pane(390, 280, pane), (-10, -20));
+        assert_eq!(window_to_pane(-5, -7, pane), (-405, -307));
+        assert_eq!(window_to_pane(900, 700, pane), (500, 400));
+    }
+
+    #[test]
+    fn pane_positions_are_moved_to_window() {
+        let pane = Rect::new(400, 300, 400, 300);
+
+        assert_eq!(pane_to_window(0, 0, pane), (400, 300));
+        assert_eq!(pane_to_window(57, 123, pane), (457, 423));
+        assert_eq!(pane_to_window(399, 299, pane), (799, 599));
+    }
+
+    #[test]
+    fn mouse_position_survives_conversion_to_window() {
+        let pane = Rect::new(402, 302, 396, 296);
+
+        for (x, y) in [(0, 0), (57, 123), (395, 295)] {
+            let (window_x, window_y) = pane_to_window(x, y, pane);
+            let mouse = Mouse { x: window_x, y: window_y, ..Mouse::default() };
+
+            assert_eq!(mouse.position(pane), (x, y));
+            assert_eq!(
+                window_to_pane(window_x as i32, window_y as i32, pane),
+                (x as i32, y as i32)
+            );
+        }
+    }
+
+    #[test]
+    fn positions_never_overflow() {
+        let pane = Rect::new(u32::MAX, u32::MAX, 10, 10);
+
+        assert_eq!(window_to_pane(i32::MIN, i32::MIN, pane), (i32::MIN, i32::MIN));
+        assert_eq!(window_to_pane(0, 0, pane), (-i32::MAX, -i32::MAX));
+        assert_eq!(pane_to_window(usize::MAX, usize::MAX, pane), (usize::MAX, usize::MAX));
+    }
+
+    /// Pane in the bottom-right corner of a window with 800 by 600 pixels.
+    const PANE: Rect = Rect { x: 402, y: 302, width: 396, height: 296 };
+
+    /// Handle pointer input for the terminal of [`PANE`], which has 39 columns and 14 lines.
+    ///
+    /// The escape sequences enable modes of the terminal before the input is handled. Returns
+    /// the state of the mouse and the mouse cursor afterwards, with everything which was
+    /// written to the PTY.
+    fn pointer_input(
+        is_split: bool,
+        modes: &str,
+        mut mouse: Mouse,
+        input: impl FnOnce(&mut Processor<MockEventProxy, ActionContext<'_, MockEventProxy>>),
+    ) -> (Mouse, Option<CursorIcon>, String) {
+        let mut clipboard = Clipboard::new_nop();
+        let cfg = UiConfig::default();
+        let size = SizeInfo::new(PANE.width as f32, PANE.height as f32, 10., 20., 3., 8., false);
+
+        let mut terminal = Term::new(cfg.term_options(), &size, MockEventProxy);
+        let mut parser: alacritty_terminal::vte::ansi::Processor =
+            alacritty_terminal::vte::ansi::Processor::new();
+        parser.advance(&mut terminal, modes.as_bytes());
+        terminal.is_focused = true;
+
+        let mut inline_search_state = InlineSearchState::default();
+        let mut message_buffer = MessageBuffer::default();
+
+        let context = ActionContext {
+            terminal: &mut terminal,
+            mouse: &mut mouse,
+            size_info: &size,
+            clipboard: &mut clipboard,
+            modifiers: Default::default(),
+            message_buffer: &mut message_buffer,
+            inline_search_state: &mut inline_search_state,
+            config: &cfg,
+            pane_id: PaneId::next(),
+            pane_ops: Vec::new(),
+            close_window_requests: 0,
+            pane_rect: PANE,
+            is_split,
+            mouse_cursor: None,
+            pty_writes: Default::default(),
+            touch: Default::default(),
+            copied_selections: Vec::new(),
+            selection_scrolling_stops: 0,
+        };
+
+        let mut processor = Processor::new(context);
+        input(&mut processor);
+
+        let mouse_cursor = processor.ctx.mouse_cursor;
+        let pty_writes = String::from_utf8(processor.ctx.pty_writes.take()).unwrap();
+
+        (mouse, mouse_cursor, pty_writes)
+    }
+
+    /// Escape sequences for reporting all mouse events with their position in decimals.
+    const REPORT_MOUSE: &str = "\x1b[?1003h\x1b[?1006h";
+
+    fn position(x: f64, y: f64) -> PhysicalPosition<f64> {
+        PhysicalPosition::new(x, y)
+    }
+
+    /// Change the modes of a terminal with escape sequences.
+    fn set_modes(terminal: &mut Term<MockEventProxy>, modes: &str) {
+        let mut parser: alacritty_terminal::vte::ansi::Processor =
+            alacritty_terminal::vte::ansi::Processor::new();
+        parser.advance(terminal, modes.as_bytes());
+    }
+
+    /// Buttons whose next release is ignored, in the order left, middle, right.
+    fn ignored_releases(mouse: &Mouse) -> [bool; 3] {
+        [mouse.left_release_ignored, mouse.middle_release_ignored, mouse.right_release_ignored]
+    }
+
+    #[test]
+    fn position_is_only_inside_of_pane_with_its_pixel() {
+        assert!(pane_contains(PANE, 402, 302));
+        assert!(pane_contains(PANE, 797, 597));
+        assert!(pane_contains(PANE, 600, 450));
+
+        // The frame around the pane and all other panes are outside of it.
+        assert!(!pane_contains(PANE, 401, 302));
+        assert!(!pane_contains(PANE, 402, 301));
+        assert!(!pane_contains(PANE, 798, 597));
+        assert!(!pane_contains(PANE, 797, 598));
+        assert!(!pane_contains(PANE, 100, 100));
+
+        // Positions outside of the window never wrap around.
+        assert!(!pane_contains(PANE, -1, 302));
+        assert!(!pane_contains(PANE, 402, -1));
+        assert!(!pane_contains(Rect::new(0, 0, 800, 600), -1, -1));
+        assert!(!pane_contains(Rect::new(0, 0, u32::MAX, u32::MAX), i32::MIN, i32::MIN));
+        assert!(pane_contains(Rect::new(0, 0, u32::MAX, u32::MAX), i32::MAX, i32::MAX));
+    }
+
+    #[test]
+    fn motion_is_relative_to_pane() {
+        let (mouse, mouse_cursor, _) = pointer_input(false, "", Mouse::default(), |processor| {
+            processor.mouse_moved(position(457., 423.));
+        });
+
+        // The position is kept in the pixels of the window.
+        assert_eq!((mouse.x, mouse.y), (457, 423));
+        assert_eq!(mouse.position(PANE), (55, 121));
+        assert!(mouse.inside_text_area);
+        assert_eq!(mouse_cursor, Some(CursorIcon::Text));
+
+        // The cell is the one below the pointer inside of the pane, not inside of the window.
+        let size = SizeInfo::new(396., 296., 10., 20., 3., 8., false);
+        assert_eq!(mouse.point(&size, PANE, 0), Point::new(Line(5), Column(5)));
+    }
+
+    #[test]
+    fn motion_is_reported_with_cell_of_pane() {
+        let (_, _, pty_writes) = pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+            processor.mouse_moved(position(457., 423.));
+        });
+
+        assert_eq!(pty_writes, "\x1b[<35;6;6M");
+    }
+
+    #[test]
+    fn motion_outside_of_pane_is_ignored_in_split_window() {
+        let (mouse, mouse_cursor, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_moved(position(457., 423.));
+                processor.ctx.pty_writes.borrow_mut().clear();
+
+                // Another pane, the frame around the pane and the outside of the window.
+                processor.mouse_moved(position(100., 100.));
+                processor.mouse_moved(position(401., 423.));
+                processor.mouse_moved(position(457., 598.));
+                processor.mouse_moved(position(-20., 900.));
+            });
+
+        // The terminal neither sees the motion, nor does it keep the pointer.
+        assert_eq!(pty_writes, "");
+        assert_eq!((mouse.x, mouse.y), (457, 423));
+        assert!(!mouse.inside_text_area);
+        assert!(mouse.hint_highlight_dirty);
+        assert_eq!(mouse_cursor, Some(CursorIcon::Default));
+        assert_eq!(mouse.pointer, Some((-20, 900)));
+    }
+
+    #[test]
+    fn motion_returning_to_pane_is_handled_again() {
+        let (mouse, mouse_cursor, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_moved(position(457., 423.));
+                processor.mouse_moved(position(100., 100.));
+                processor.ctx.pty_writes.borrow_mut().clear();
+
+                // The pointer returns to the cell it has left the pane from.
+                processor.mouse_moved(position(457., 423.));
+            });
+
+        assert!(mouse.inside_text_area);
+        assert_eq!(mouse_cursor, Some(CursorIcon::Default));
+        assert_eq!(pty_writes, "");
+
+        // Without mouse reporting, the mouse cursor of the terminal is restored.
+        let (_, mouse_cursor, _) = pointer_input(true, "", Mouse::default(), |processor| {
+            processor.mouse_moved(position(457., 423.));
+            processor.mouse_moved(position(100., 100.));
+            assert_eq!(processor.ctx.mouse_cursor, Some(CursorIcon::Default));
+
+            processor.mouse_moved(position(457., 423.));
+        });
+        assert_eq!(mouse_cursor, Some(CursorIcon::Text));
+
+        // This is also the case for the padding of the pane, which is outside of its text area.
+        let (mouse, mouse_cursor, _) = pointer_input(true, "", Mouse::default(), |processor| {
+            processor.mouse_moved(position(403., 423.));
+            processor.mouse_moved(position(100., 100.));
+            assert_eq!(processor.ctx.mouse_cursor, Some(CursorIcon::Default));
+
+            processor.mouse_moved(position(403., 423.));
+        });
+        assert!(!mouse.inside_text_area);
+        assert_eq!(mouse_cursor, Some(CursorIcon::Text));
+    }
+
+    #[test]
+    fn motion_outside_of_pane_is_clamped_in_window_without_splits() {
+        let (mouse, _, pty_writes) =
+            pointer_input(false, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_moved(position(457., 423.));
+                processor.ctx.pty_writes.borrow_mut().clear();
+
+                processor.mouse_moved(position(100., 100.));
+            });
+
+        // This is the behavior of a window without panes, which must not change.
+        assert_eq!((mouse.x, mouse.y), (402, 302));
+        assert_eq!(pty_writes, "\x1b[<35;1;1M");
+    }
+
+    #[test]
+    fn drag_outside_of_pane_is_clamped_to_its_grid() {
+        let (mouse, _, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_moved(position(457., 423.));
+                processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+                processor.ctx.pty_writes.borrow_mut().clear();
+
+                // Drag across another pane and beyond the window.
+                processor.mouse_moved(position(100., 100.));
+                processor.mouse_moved(position(5000., 5000.));
+                processor.mouse_moved(position(-5000., -5000.));
+            });
+
+        // No position outside of the grid is ever reported.
+        assert_eq!(pty_writes, "\x1b[<32;1;1M\x1b[<32;39;14M\x1b[<32;1;1M");
+        assert_eq!((mouse.x, mouse.y), (402, 302));
+        assert_eq!(mouse.left_button_state, ElementState::Pressed);
+    }
+
+    #[test]
+    fn drag_ends_outside_of_pane() {
+        let (mouse, mouse_cursor, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_moved(position(457., 423.));
+                processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+                processor.mouse_input(ElementState::Pressed, MouseButton::Right);
+                processor.mouse_moved(position(100., 100.));
+                processor.ctx.pty_writes.borrow_mut().clear();
+
+                // The position a drag is clamped to is inside of the text area of panes without
+                // padding, which have no room left next to their last column.
+                processor.ctx.mouse.inside_text_area = true;
+                processor.ctx.mouse.hint_highlight_dirty = false;
+
+                // The pane keeps the pointer for as long as any button is held.
+                processor.mouse_input(ElementState::Released, MouseButton::Right);
+                assert!(processor.ctx.mouse.inside_text_area);
+                assert!(!processor.ctx.mouse.hint_highlight_dirty);
+                processor.ctx.pty_writes.borrow_mut().clear();
+
+                processor.mouse_input(ElementState::Released, MouseButton::Left);
+
+                // The pointer is above another pane, so no hint of this one stays highlighted.
+                assert!(!processor.ctx.mouse.inside_text_area);
+                assert!(processor.ctx.mouse.hint_highlight_dirty);
+
+                // Motion without a button is ignored again.
+                processor.mouse_moved(position(120., 120.));
+                processor.mouse_moved(position(5000., 5000.));
+            });
+
+        assert_eq!(pty_writes, "\x1b[<0;1;1m");
+        assert_eq!(mouse.left_button_state, ElementState::Released);
+        assert_eq!((mouse.x, mouse.y), (402, 302));
+        assert!(!mouse.inside_text_area);
+        assert_eq!(mouse_cursor, Some(CursorIcon::Default));
+    }
+
+    #[test]
+    fn buttons_outside_of_pane_are_ignored_in_split_window() {
+        for modes in ["", REPORT_MOUSE] {
+            let (mouse, _, pty_writes) =
+                pointer_input(true, modes, Mouse::default(), |processor| {
+                    processor.mouse_moved(position(100., 100.));
+
+                    for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+                        processor.mouse_input(ElementState::Pressed, button);
+                        processor.mouse_input(ElementState::Released, button);
+                    }
+                });
+
+            // Neither is anything reported, nor a click or selection started.
+            assert_eq!(pty_writes, "");
+            assert_eq!(mouse.left_button_state, ElementState::Released);
+            assert_eq!(mouse.middle_button_state, ElementState::Released);
+            assert_eq!(mouse.right_button_state, ElementState::Released);
+            assert_eq!(mouse.click_state, ClickState::None);
+        }
+
+        // The position of the pointer is unknown until it has moved.
+        let (mouse, _, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+            });
+        assert_eq!(pty_writes, "");
+        assert_eq!(mouse.left_button_state, ElementState::Released);
+    }
+
+    #[test]
+    fn release_of_ignored_press_is_ignored_inside_of_pane() {
+        // A release in selection mode would finish the selection and launch hints.
+        for modes in [REPORT_MOUSE, ""] {
+            let (mouse, _, pty_writes) =
+                pointer_input(true, modes, Mouse::default(), |processor| {
+                    // The button is pressed above the frame of the pane or another pane.
+                    processor.mouse_moved(position(100., 100.));
+                    processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+
+                    processor.mouse_moved(position(457., 423.));
+                    processor.ctx.pty_writes.borrow_mut().clear();
+                    processor.mouse_input(ElementState::Released, MouseButton::Left);
+
+                    assert_eq!(processor.ctx.copied_selections, []);
+                    assert_eq!(processor.ctx.selection_scrolling_stops, 0);
+                });
+
+            // The application has never seen the press, so it must not see its release.
+            assert_eq!(pty_writes, "");
+            assert_eq!(mouse.left_button_state, ElementState::Released);
+        }
+
+        // All buttons are handled by the pane of a window which isn't split, like in a window
+        // without panes.
+        let (_, _, pty_writes) =
+            pointer_input(false, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_input(ElementState::Released, MouseButton::Left);
+            });
+        assert_eq!(pty_writes, "\x1b[<0;1;1m");
+    }
+
+    #[test]
+    fn buttons_without_tracked_state_are_handled_inside_of_pane() {
+        let (_, _, pty_writes) = pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+            processor.mouse_moved(position(457., 423.));
+            processor.ctx.pty_writes.borrow_mut().clear();
+
+            // Neither is reported, but both reach the terminal for its mouse bindings.
+            processor.mouse_input(ElementState::Pressed, MouseButton::Back);
+            processor.mouse_input(ElementState::Released, MouseButton::Back);
+        });
+        assert_eq!(pty_writes, "");
+
+        let (mouse, ..) = pointer_input(true, "", Mouse::default(), |processor| {
+            processor.mouse_moved(position(457., 423.));
+            processor.mouse_input(ElementState::Pressed, MouseButton::Back);
+        });
+        assert_eq!(mouse.click_state, ClickState::Click);
+
+        let (mouse, ..) = pointer_input(true, "", Mouse::default(), |processor| {
+            processor.mouse_moved(position(100., 100.));
+            processor.mouse_input(ElementState::Pressed, MouseButton::Back);
+        });
+        assert_eq!(mouse.click_state, ClickState::None);
+    }
+
+    #[test]
+    fn held_buttons_are_released_for_application_exactly_once() {
+        let (mouse, _, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_moved(position(457., 423.));
+                processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+                processor.mouse_input(ElementState::Pressed, MouseButton::Right);
+                processor.ctx.pty_writes.borrow_mut().clear();
+
+                processor.release_mouse_buttons(true);
+                processor.release_mouse_buttons(true);
+
+                // The releases of the user arrive later, with the pointer above the pane or
+                // anywhere else.
+                processor.mouse_input(ElementState::Released, MouseButton::Left);
+                processor.mouse_moved(position(100., 100.));
+                processor.mouse_input(ElementState::Released, MouseButton::Right);
+
+                // Nothing is selected while the application handles the mouse.
+                assert_eq!(processor.ctx.copied_selections, []);
+            });
+
+        // Every button is released at the cell it was pressed at.
+        assert_eq!(pty_writes, "\x1b[<0;6;6m\x1b[<2;6;6m");
+        assert_eq!(mouse.left_button_state, ElementState::Released);
+        assert_eq!(mouse.right_button_state, ElementState::Released);
+
+        // A release the user didn't make must never launch a hint.
+        assert!(mouse.block_hint_launcher);
+    }
+
+    #[test]
+    fn held_buttons_are_released_for_application_with_shift_of_key_binding() {
+        let (mouse, _, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_moved(position(457., 423.));
+                processor.mouse_input(ElementState::Pressed, MouseButton::Middle);
+                processor.ctx.pty_writes.borrow_mut().clear();
+
+                // The buttons are released by key bindings, most of which require Shift.
+                processor.ctx.modifiers = ModifiersState::SHIFT.into();
+                processor.release_mouse_buttons(false);
+            });
+
+        assert_eq!(pty_writes, "\x1b[<5;6;6m");
+        assert_eq!(mouse.middle_button_state, ElementState::Released);
+    }
+
+    #[test]
+    fn held_buttons_are_released_for_selection() {
+        // The selection is only copied by releases the user has asked for.
+        for copy_selection in [true, false] {
+            let (mouse, _, pty_writes) = pointer_input(true, "", Mouse::default(), |processor| {
+                processor.mouse_moved(position(457., 423.));
+                processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+                processor.mouse_input(ElementState::Pressed, MouseButton::Right);
+
+                processor.release_mouse_buttons(copy_selection);
+
+                // The viewport isn't scrolled for a drag which has ended.
+                assert_eq!(processor.ctx.selection_scrolling_stops, 1);
+
+                let copied: &[ClipboardType] =
+                    if copy_selection { &[ClipboardType::Selection] } else { &[] };
+                assert_eq!(processor.ctx.copied_selections, copied);
+            });
+
+            assert_eq!(pty_writes, "");
+            assert_eq!(mouse.left_button_state, ElementState::Released);
+            assert_eq!(mouse.right_button_state, ElementState::Released);
+            assert!(mouse.block_hint_launcher);
+        }
+
+        // The middle button never selects anything.
+        pointer_input(true, "", Mouse::default(), |processor| {
+            processor.mouse_moved(position(457., 423.));
+            processor.mouse_input(ElementState::Pressed, MouseButton::Middle);
+
+            processor.release_mouse_buttons(true);
+
+            assert_eq!(processor.ctx.mouse.middle_button_state, ElementState::Released);
+            assert_eq!(processor.ctx.copied_selections, []);
+        });
+    }
+
+    #[test]
+    fn held_buttons_of_unreported_press_are_released_without_report() {
+        // The selection is only copied by releases the user has asked for.
+        for copy_selection in [true, false] {
+            let (mouse, _, pty_writes) =
+                pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                    processor.mouse_moved(position(457., 423.));
+                    processor.ctx.pty_writes.borrow_mut().clear();
+
+                    // Shift selects text instead of reporting the button to the application.
+                    processor.ctx.modifiers = ModifiersState::SHIFT.into();
+                    processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+
+                    processor.release_mouse_buttons(copy_selection);
+
+                    let copied: &[ClipboardType] =
+                        if copy_selection { &[ClipboardType::Selection] } else { &[] };
+                    assert_eq!(processor.ctx.copied_selections, copied);
+                });
+
+            // The application has never seen the press, so it must not see its release.
+            assert_eq!(pty_writes, "");
+            assert_eq!(mouse.left_button_state, ElementState::Released);
+        }
+    }
+
+    #[test]
+    fn held_buttons_are_released_like_their_press_after_change_of_mouse_mode() {
+        // The application starts tracking the mouse while text is selected with a drag.
+        let (_, _, pty_writes) = pointer_input(true, "", Mouse::default(), |processor| {
+            processor.mouse_moved(position(457., 423.));
+            processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+            set_modes(processor.ctx.terminal, REPORT_MOUSE);
+
+            processor.release_mouse_buttons(true);
+
+            assert_eq!(processor.ctx.copied_selections, [ClipboardType::Selection]);
+        });
+        assert_eq!(pty_writes, "");
+
+        // The application stops tracking the mouse after the press was reported to it, which
+        // is handled like the release of the user.
+        let (_, _, pty_writes) = pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+            processor.mouse_moved(position(457., 423.));
+            processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+            processor.ctx.pty_writes.borrow_mut().clear();
+            set_modes(processor.ctx.terminal, "\x1b[?1003l");
+
+            processor.release_mouse_buttons(true);
+
+            assert_eq!(processor.ctx.copied_selections, [ClipboardType::Selection]);
+        });
+        assert_eq!(pty_writes, "");
+    }
+
+    #[test]
+    fn release_of_user_is_ignored_once_released_for_application() {
+        // The window isn't split anymore once the release of the user arrives, like after the
+        // exit of the only other pane.
+        for is_split in [false, true] {
+            let (mouse, _, pty_writes) =
+                pointer_input(is_split, REPORT_MOUSE, Mouse::default(), |processor| {
+                    processor.mouse_moved(position(457., 423.));
+                    processor.ctx.pty_writes.borrow_mut().clear();
+                    processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+
+                    processor.release_mouse_buttons(false);
+                    assert_eq!(ignored_releases(processor.ctx.mouse), [true, false, false]);
+
+                    processor.mouse_input(ElementState::Released, MouseButton::Left);
+                });
+
+            // The application sees exactly one release of the button it has seen the press of.
+            assert_eq!(pty_writes, "\x1b[<0;6;6M\x1b[<0;6;6m", "split: {is_split}");
+            assert_eq!(mouse.left_button_state, ElementState::Released);
+            assert_eq!(ignored_releases(&mouse), [false; 3]);
+        }
+    }
+
+    #[test]
+    fn release_of_user_is_ignored_once_released_for_selection() {
+        for button in [MouseButton::Left, MouseButton::Right] {
+            pointer_input(false, "", Mouse::default(), |processor| {
+                processor.mouse_moved(position(457., 423.));
+                processor.mouse_input(ElementState::Pressed, button);
+
+                // The drag is ended without the user asking for it, like by the exit of the
+                // only other pane.
+                processor.release_mouse_buttons(false);
+
+                // Handling the release of the user would copy the selection and launch the
+                // hint below the mouse, neither of which the test's context has an
+                // implementation for.
+                processor.mouse_input(ElementState::Released, button);
+
+                assert_eq!(processor.ctx.copied_selections, []);
+                assert_eq!(processor.ctx.selection_scrolling_stops, 1);
+                assert_eq!(ignored_releases(processor.ctx.mouse), [false; 3]);
+            });
+        }
+    }
+
+    #[test]
+    fn release_of_user_is_ignored_by_pane_filling_window_afterwards() {
+        for modes in [REPORT_MOUSE, ""] {
+            // The button is held above a pane which is closed, or whose shell exits.
+            let (mut mouse, ..) =
+                pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                    processor.mouse_moved(position(457., 423.));
+                    processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+
+                    processor.release_mouse_buttons(false);
+                });
+
+            // The only other pane of the window becomes the active one.
+            mouse.reset_grid_state();
+
+            let (mouse, _, pty_writes) = pointer_input(false, modes, mouse, |processor| {
+                processor.sync_pointer();
+
+                processor.mouse_input(ElementState::Released, MouseButton::Left);
+
+                assert_eq!(processor.ctx.copied_selections, []);
+            });
+
+            // Neither does its application see the release of a press it has never seen, nor
+            // is its selection copied.
+            assert_eq!(pty_writes, "");
+            assert_eq!(ignored_releases(&mouse), [false; 3]);
+        }
+    }
+
+    #[test]
+    fn press_after_ignored_release_is_handled_again() {
+        // The button was let go outside of the window, so its release has never arrived.
+        for is_split in [false, true] {
+            let mouse = Mouse { left_release_ignored: true, ..Mouse::default() };
+
+            let (mouse, _, pty_writes) =
+                pointer_input(is_split, REPORT_MOUSE, mouse, |processor| {
+                    processor.mouse_moved(position(457., 423.));
+                    processor.ctx.pty_writes.borrow_mut().clear();
+
+                    processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+                    assert_eq!(ignored_releases(processor.ctx.mouse), [false; 3]);
+
+                    processor.mouse_input(ElementState::Released, MouseButton::Left);
+                });
+
+            assert_eq!(pty_writes, "\x1b[<0;6;6M\x1b[<0;6;6m", "split: {is_split}");
+            assert_eq!(mouse.left_button_state, ElementState::Released);
+            assert_eq!(ignored_releases(&mouse), [false; 3]);
+        }
+
+        // A press which isn't meant for the pane starts over as well, with the release which
+        // is ignored being its own.
+        let mouse = Mouse { left_release_ignored: true, ..Mouse::default() };
+        let (mouse, _, pty_writes) = pointer_input(true, REPORT_MOUSE, mouse, |processor| {
+            processor.mouse_moved(position(100., 100.));
+            processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+            assert_eq!(ignored_releases(processor.ctx.mouse), [true, false, false]);
+
+            processor.mouse_input(ElementState::Released, MouseButton::Left);
+        });
+        assert_eq!(pty_writes, "");
+        assert_eq!(mouse.left_button_state, ElementState::Released);
+        assert_eq!(ignored_releases(&mouse), [false; 3]);
+    }
+
+    #[test]
+    fn release_of_ignored_press_is_ignored_once_window_is_not_split() {
+        for modes in [REPORT_MOUSE, ""] {
+            for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+                // The button is pressed above the frame of the pane or another pane.
+                let (mut mouse, _, pty_writes) =
+                    pointer_input(true, modes, Mouse::default(), |processor| {
+                        processor.mouse_moved(position(100., 100.));
+                        processor.mouse_input(ElementState::Pressed, button);
+                    });
+                assert_eq!(pty_writes, "");
+
+                // The only other pane of the window is closed or its shell exits, so the pane
+                // fills the window again.
+                mouse.reset_grid_state();
+
+                let (mouse, _, pty_writes) = pointer_input(false, modes, mouse, |processor| {
+                    processor.sync_pointer();
+
+                    // Handling the release would copy the selection and launch the hint below
+                    // the mouse, neither of which the test's context has an implementation
+                    // for.
+                    processor.mouse_input(ElementState::Released, button);
+
+                    assert_eq!(processor.ctx.copied_selections, []);
+                });
+
+                // The application has never seen the press, so it must not see its release.
+                assert_eq!(pty_writes, "", "{button:?}");
+                assert_eq!(ignored_releases(&mouse), [false; 3], "{button:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn release_without_press_is_ignored_in_split_window() {
+        // The press was never received by the window, so no pane has seen it.
+        for modes in [REPORT_MOUSE, ""] {
+            let (mouse, _, pty_writes) =
+                pointer_input(true, modes, Mouse::default(), |processor| {
+                    processor.mouse_moved(position(457., 423.));
+                    processor.ctx.pty_writes.borrow_mut().clear();
+
+                    processor.mouse_input(ElementState::Released, MouseButton::Left);
+
+                    assert_eq!(processor.ctx.copied_selections, []);
+                });
+
+            assert_eq!(pty_writes, "");
+            assert_eq!(mouse.left_button_state, ElementState::Released);
+            assert_eq!(ignored_releases(&mouse), [false; 3]);
+        }
+    }
+
+    #[test]
+    fn buttons_inside_of_pane_are_handled_after_ignored_press() {
+        let (mouse, _, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                // The window is still split once the button is released.
+                processor.mouse_moved(position(100., 100.));
+                processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+                assert_eq!(ignored_releases(processor.ctx.mouse), [true, false, false]);
+                processor.mouse_input(ElementState::Released, MouseButton::Left);
+                assert_eq!(ignored_releases(processor.ctx.mouse), [false; 3]);
+
+                processor.mouse_moved(position(457., 423.));
+                processor.ctx.pty_writes.borrow_mut().clear();
+
+                // The next click inside of the pane is handled right away.
+                processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+                assert_eq!(ignored_releases(processor.ctx.mouse), [false; 3]);
+                processor.mouse_input(ElementState::Released, MouseButton::Left);
+            });
+
+        assert_eq!(pty_writes, "\x1b[<0;6;6M\x1b[<0;6;6m");
+        assert_eq!(mouse.left_button_state, ElementState::Released);
+        assert_eq!(ignored_releases(&mouse), [false; 3]);
+    }
+
+    #[test]
+    fn ignored_presses_of_buttons_are_independent() {
+        let (mouse, _, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_moved(position(100., 100.));
+                processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+
+                // Another button is pressed and released inside of the pane, while the first
+                // one is still held.
+                processor.mouse_moved(position(457., 423.));
+                processor.ctx.pty_writes.borrow_mut().clear();
+                processor.mouse_input(ElementState::Pressed, MouseButton::Right);
+                processor.mouse_input(ElementState::Released, MouseButton::Right);
+                assert_eq!(ignored_releases(processor.ctx.mouse), [true, false, false]);
+
+                processor.mouse_input(ElementState::Released, MouseButton::Left);
+            });
+        assert_eq!(pty_writes, "\x1b[<2;6;6M\x1b[<2;6;6m");
+        assert_eq!(ignored_releases(&mouse), [false; 3]);
+
+        // Only the release of the button with the ignored press is ignored.
+        let (mouse, ..) = pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+            processor.mouse_moved(position(457., 423.));
+            processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+
+            processor.mouse_moved(position(100., 100.));
+            processor.mouse_input(ElementState::Pressed, MouseButton::Right);
+            processor.mouse_input(ElementState::Pressed, MouseButton::Back);
+        });
+        assert_eq!(ignored_releases(&mouse), [false, false, true]);
+        assert_eq!(mouse.left_button_state, ElementState::Pressed);
+    }
+
+    #[test]
+    fn ignored_releases_of_buttons_are_independent() {
+        let (mouse, _, pty_writes) =
+            pointer_input(false, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_moved(position(457., 423.));
+                processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+                processor.release_mouse_buttons(false);
+                processor.ctx.pty_writes.borrow_mut().clear();
+
+                // Another button is pressed and released while the first one is still held.
+                processor.mouse_input(ElementState::Pressed, MouseButton::Right);
+                processor.mouse_input(ElementState::Released, MouseButton::Right);
+                assert_eq!(ignored_releases(processor.ctx.mouse), [true, false, false]);
+
+                processor.mouse_input(ElementState::Released, MouseButton::Left);
+            });
+        assert_eq!(pty_writes, "\x1b[<2;6;6M\x1b[<2;6;6m");
+        assert_eq!(ignored_releases(&mouse), [false; 3]);
+
+        // Only the releases of the buttons which were held are ignored.
+        let (mouse, ..) = pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+            processor.mouse_moved(position(457., 423.));
+            processor.mouse_input(ElementState::Pressed, MouseButton::Middle);
+            processor.mouse_input(ElementState::Pressed, MouseButton::Right);
+
+            processor.release_mouse_buttons(false);
+        });
+        assert_eq!(ignored_releases(&mouse), [false, true, true]);
+    }
+
+    #[test]
+    fn buttons_of_window_without_splits_are_never_ignored() {
+        let (mouse, _, pty_writes) =
+            pointer_input(false, REPORT_MOUSE, Mouse::default(), |processor| {
+                for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+                    processor.mouse_input(ElementState::Pressed, button);
+                    processor.mouse_input(ElementState::Released, button);
+
+                    // Even the release of a button without a press is handled.
+                    processor.mouse_input(ElementState::Released, button);
+                }
+            });
+
+        // This is the behavior of a window without panes, which must not change.
+        let expected = "\x1b[<0;1;1M\x1b[<0;1;1m\x1b[<0;1;1m\x1b[<1;1;1M\x1b[<1;1;1m\x1b[<1;1;1m\
+                        \x1b[<2;1;1M\x1b[<2;1;1m\x1b[<2;1;1m";
+        assert_eq!(pty_writes, expected);
+        assert_eq!(ignored_releases(&mouse), [false; 3]);
+    }
+
+    #[test]
+    fn release_without_held_buttons_changes_nothing() {
+        for modes in ["", REPORT_MOUSE] {
+            let (mouse, mouse_cursor, pty_writes) =
+                pointer_input(true, modes, Mouse::default(), |processor| {
+                    processor.release_mouse_buttons(true);
+
+                    assert_eq!(processor.ctx.copied_selections, []);
+                    assert_eq!(processor.ctx.selection_scrolling_stops, 0);
+                });
+
+            assert_eq!(pty_writes, "");
+            assert_eq!(mouse_cursor, None);
+            assert!(!mouse.block_hint_launcher);
+        }
+    }
+
+    #[test]
+    fn mouse_of_entered_pane_is_below_pointer() {
+        // The pointer was moved to the text of this pane while a different one was active,
+        // which has left the mouse at the position closest to it.
+        let mouse = || Mouse { x: 500, y: 592, pointer: Some((457, 423)), ..Mouse::default() };
+        let warning = || Message::new("warning".into(), MessageType::Warning);
+
+        let (mouse_after, mouse_cursor, _) = pointer_input(true, "", mouse(), |processor| {
+            // The old position is the one of the message bar below the text of this pane.
+            processor.ctx.message_buffer.push(warning());
+
+            processor.sync_pointer();
+        });
+        assert_eq!(mouse_cursor, Some(CursorIcon::Text));
+        assert_eq!((mouse_after.x, mouse_after.y), (457, 423));
+        assert!(mouse_after.inside_text_area);
+
+        // The mouse isn't moved to a pointer which is above another pane.
+        let mouse = Mouse { pointer: Some((100, 100)), ..mouse() };
+        let (mouse_after, mouse_cursor, _) = pointer_input(true, "", mouse, |processor| {
+            processor.ctx.message_buffer.push(warning());
+
+            processor.sync_pointer();
+        });
+        assert_eq!(mouse_cursor, Some(CursorIcon::Default));
+        assert_eq!((mouse_after.x, mouse_after.y), (500, 592));
+        assert!(!mouse_after.inside_text_area);
+    }
+
+    #[test]
+    fn mouse_of_pane_filling_window_again_is_below_pointer() {
+        // The pointer was above another pane, which was closed without the pointer moving.
+        let mouse = Mouse { x: 500, y: 592, pointer: Some((457, 423)), ..Mouse::default() };
+
+        let (mouse_after, _, pty_writes) = pointer_input(false, REPORT_MOUSE, mouse, |processor| {
+            processor.sync_pointer();
+
+            // The buttons of a window which isn't split rely on the mouse being up to date.
+            processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+        });
+        assert_eq!(pty_writes, "\x1b[<0;6;6M");
+        assert_eq!((mouse_after.x, mouse_after.y), (457, 423));
+    }
+
+    #[test]
+    fn buttons_inside_of_pane_are_handled() {
+        let (mouse, _, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_moved(position(457., 423.));
+                processor.ctx.pty_writes.borrow_mut().clear();
+
+                processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+            });
+        assert_eq!(pty_writes, "\x1b[<0;6;6M");
+        assert_eq!(mouse.left_button_state, ElementState::Pressed);
+
+        let (mouse, ..) = pointer_input(true, "", Mouse::default(), |processor| {
+            processor.mouse_moved(position(457., 423.));
+            processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+        });
+        assert_eq!(mouse.click_state, ClickState::Click);
+    }
+
+    #[test]
+    fn buttons_without_known_pointer_are_handled_in_window_without_splits() {
+        let (mouse, _, pty_writes) =
+            pointer_input(false, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+            });
+
+        // This is the behavior of a window without panes, which must not change.
+        assert_eq!(pty_writes, "\x1b[<0;1;1M");
+        assert_eq!(mouse.left_button_state, ElementState::Pressed);
+    }
+
+    #[test]
+    fn press_uses_position_of_pointer_inside_of_new_pane() {
+        // The pointer was moved while a different pane was active, which has ignored it.
+        let mouse = Mouse { x: 10, y: 20, pointer: Some((457, 423)), ..Mouse::default() };
+
+        let (mouse, _, pty_writes) = pointer_input(true, REPORT_MOUSE, mouse, |processor| {
+            processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+        });
+
+        assert_eq!(pty_writes, "\x1b[<0;6;6M");
+        assert_eq!((mouse.x, mouse.y), (457, 423));
+    }
+
+    #[test]
+    fn wheel_outside_of_pane_is_ignored_in_split_window() {
+        let scroll = |processor: &mut Processor<_, ActionContext<'_, _>>| {
+            let delta = MouseScrollDelta::LineDelta(0., 2.);
+            processor.mouse_wheel_input(delta, TouchPhase::Moved);
+        };
+
+        let (mouse, _, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.mouse_moved(position(100., 100.));
+                scroll(processor);
+            });
+        assert_eq!(pty_writes, "");
+        assert_eq!(mouse.accumulated_scroll.y, 0.);
+
+        let (_, _, pty_writes) = pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+            processor.mouse_moved(position(457., 423.));
+            processor.ctx.pty_writes.borrow_mut().clear();
+            scroll(processor);
+        });
+        assert_eq!(pty_writes, "\x1b[<64;6;6M\x1b[<64;6;6M");
+
+        // The pointer was moved while a different pane was active, which has ignored it.
+        let mouse = Mouse { x: 10, y: 20, pointer: Some((457, 423)), ..Mouse::default() };
+        let (_, _, pty_writes) = pointer_input(true, REPORT_MOUSE, mouse, |processor| {
+            scroll(processor);
+        });
+        assert_eq!(pty_writes, "\x1b[<64;6;6M\x1b[<64;6;6M");
+
+        // The wheel always scrolls the terminal of a window without splits.
+        let (_, _, pty_writes) =
+            pointer_input(false, REPORT_MOUSE, Mouse::default(), |processor| scroll(processor));
+        assert_eq!(pty_writes, "\x1b[<64;1;1M\x1b[<64;1;1M");
+    }
+
+    #[test]
+    fn wheel_scrolls_active_pane_while_pointer_is_unknown() {
+        let scroll = |processor: &mut Processor<_, ActionContext<'_, _>>| {
+            let delta = MouseScrollDelta::LineDelta(0., 1.);
+            processor.mouse_wheel_input(delta, TouchPhase::Moved);
+        };
+
+        // The window was opened below a pointer which hasn't moved since.
+        let (mouse, _, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| scroll(processor));
+        assert_eq!(pty_writes, "\x1b[<64;1;1M");
+        assert_eq!(mouse.pointer, None);
+
+        // The pointer has left the window.
+        let mouse = Mouse { x: 457, y: 423, pointer: None, ..Mouse::default() };
+        let (_, _, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, mouse, |processor| scroll(processor));
+        assert_eq!(pty_writes, "\x1b[<64;6;6M");
+
+        // A pointer which is known to be above another pane doesn't scroll this one.
+        let mouse = Mouse { x: 457, y: 423, pointer: Some((100, 100)), ..Mouse::default() };
+        let (_, _, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, mouse, |processor| scroll(processor));
+        assert_eq!(pty_writes, "");
+    }
+
+    #[test]
+    fn buttons_and_wheel_keep_mouse_of_window_without_splits() {
+        // The cell below the pointer has changed without the pointer having moved, like after
+        // a change of the font size.
+        let stale_mouse = || Mouse {
+            x: 457,
+            y: 423,
+            cell_side: Side::Right,
+            inside_text_area: false,
+            pointer: Some((651, 500)),
+            ..Mouse::default()
+        };
+        let assert_unchanged = |mouse: &Mouse| {
+            assert_eq!((mouse.x, mouse.y), (457, 423));
+            assert_eq!(mouse.cell_side, Side::Right);
+            assert!(!mouse.inside_text_area);
+        };
+
+        // This is the behavior of a window without panes, which must not change.
+        let (mouse, _, pty_writes) =
+            pointer_input(false, REPORT_MOUSE, stale_mouse(), |processor| {
+                processor.mouse_input(ElementState::Pressed, MouseButton::Left);
+            });
+        assert_eq!(pty_writes, "\x1b[<0;6;6M");
+        assert_unchanged(&mouse);
+
+        let (mouse, _, pty_writes) =
+            pointer_input(false, REPORT_MOUSE, stale_mouse(), |processor| {
+                let delta = MouseScrollDelta::LineDelta(0., 1.);
+                processor.mouse_wheel_input(delta, TouchPhase::Moved);
+            });
+        assert_eq!(pty_writes, "\x1b[<64;6;6M");
+        assert_unchanged(&mouse);
+    }
+
+    fn touch(id: u64, phase: TouchPhase, x: f64, y: f64) -> TouchEvent {
+        TouchEvent {
+            device_id: DeviceId::dummy(),
+            phase,
+            location: position(x, y),
+            force: None,
+            id,
+        }
+    }
+
+    #[test]
+    fn touch_outside_of_pane_is_ignored_in_split_window() {
+        let (mouse, _, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.on_touch_start(touch(1, TouchPhase::Started, 100., 100.));
+                assert!(matches!(processor.ctx.touch, TouchPurpose::Invalid(_)));
+
+                // Moving into the pane doesn't turn it into a touch of the terminal.
+                processor.on_touch_motion(touch(1, TouchPhase::Moved, 457., 423.));
+                assert!(matches!(processor.ctx.touch, TouchPurpose::Invalid(_)));
+
+                processor.on_touch_end(touch(1, TouchPhase::Ended, 457., 423.));
+                assert!(matches!(processor.ctx.touch, TouchPurpose::None));
+            });
+
+        // The terminal was neither clicked, nor has it seen the pointer.
+        assert_eq!(pty_writes, "");
+        assert_eq!(mouse.left_button_state, ElementState::Released);
+        assert_eq!(mouse.click_state, ClickState::None);
+        assert_eq!(mouse.pointer, None);
+    }
+
+    #[test]
+    fn touch_outside_of_pane_invalidates_gesture_of_pane() {
+        let (mouse, _, pty_writes) =
+            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| {
+                processor.on_touch_start(touch(1, TouchPhase::Started, 457., 423.));
+                assert!(matches!(processor.ctx.touch, TouchPurpose::Tap(_)));
+
+                // A second finger on another pane is no zoom of this one.
+                processor.on_touch_start(touch(2, TouchPhase::Started, 100., 100.));
+                match &processor.ctx.touch {
+                    TouchPurpose::Invalid(slots) => {
+                        assert_eq!(slots.len(), 2);
+                        assert!(slots.contains(&1) && slots.contains(&2));
+                    },
+                    purpose => panic!("unexpected touch purpose: {purpose:?}"),
+                }
+
+                // The gesture stays invalid until every finger is lifted.
+                processor.on_touch_end(touch(1, TouchPhase::Ended, 457., 423.));
+                assert!(matches!(processor.ctx.touch, TouchPurpose::Invalid(_)));
+                processor.on_touch_end(touch(2, TouchPhase::Ended, 100., 100.));
+                assert!(matches!(processor.ctx.touch, TouchPurpose::None));
+            });
+
+        assert_eq!(pty_writes, "");
+        assert_eq!(mouse.left_button_state, ElementState::Released);
+    }
+
+    #[test]
+    fn touch_is_always_handled_in_window_without_splits() {
+        pointer_input(false, "", Mouse::default(), |processor| {
+            // This is the behavior of a window without panes, which must not change.
+            processor.on_touch_start(touch(1, TouchPhase::Started, 100., 100.));
+            assert!(matches!(processor.ctx.touch, TouchPurpose::Tap(_)));
+        });
+    }
+
+    #[test]
+    fn mouse_cursor_of_terminal_is_only_shown_above_its_pane() {
+        let (_, mouse_cursor, _) = pointer_input(true, "", Mouse::default(), |processor| {
+            processor.mouse_moved(position(100., 100.));
+
+            // The mouse cursor isn't changed for a pane the pointer isn't above.
+            processor.reset_mouse_cursor();
+        });
+        assert_eq!(mouse_cursor, Some(CursorIcon::Default));
+
+        let (_, mouse_cursor, _) = pointer_input(true, "", Mouse::default(), |processor| {
+            processor.mouse_moved(position(457., 423.));
+            processor.ctx.mouse_cursor = None;
+            processor.reset_mouse_cursor();
+        });
+        assert_eq!(mouse_cursor, Some(CursorIcon::Text));
+
+        let (_, mouse_cursor, _) = pointer_input(false, "", Mouse::default(), |processor| {
+            processor.reset_mouse_cursor();
+        });
+        assert_eq!(mouse_cursor, Some(CursorIcon::Text));
     }
 
     /// Execute actions and return the requested pane operations and window close requests.
@@ -1405,6 +2876,13 @@ mod tests {
             pane_id,
             pane_ops: Vec::new(),
             close_window_requests: 0,
+            pane_rect: Rect::default(),
+            is_split: false,
+            mouse_cursor: None,
+            pty_writes: Default::default(),
+            touch: Default::default(),
+            copied_selections: Vec::new(),
+            selection_scrolling_stops: 0,
         };
 
         for action in actions {
@@ -1429,6 +2907,8 @@ mod tests {
 
         let actions = [
             Action::CreateNewPane,
+            Action::SplitRight,
+            Action::SplitDown,
             Action::FocusNextPane,
             Action::FocusPreviousPane,
             Action::ClosePane,
@@ -1436,8 +2916,14 @@ mod tests {
         let (pane_ops, close_window_requests) = execute_actions(pane_id, &actions);
 
         // The pane to close is the one which has handled the action.
-        let expected =
-            [PaneOp::Create, PaneOp::FocusNext, PaneOp::FocusPrevious, PaneOp::Close(pane_id)];
+        let expected = [
+            PaneOp::Create,
+            PaneOp::Split(SplitDirection::Right),
+            PaneOp::Split(SplitDirection::Down),
+            PaneOp::FocusNext,
+            PaneOp::FocusPrevious,
+            PaneOp::Close(pane_id),
+        ];
         assert_eq!(pane_ops, expected);
         assert_eq!(close_window_requests, 0);
     }

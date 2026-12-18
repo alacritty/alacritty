@@ -13,9 +13,9 @@ use alacritty_terminal::term::{self, RenderableContent as TerminalContent, Term,
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 
 use crate::config::UiConfig;
+use crate::display::SizeInfo;
 use crate::display::color::{CellRgb, DIM_FACTOR, List, Rgb};
 use crate::display::hint::{self, HintState};
-use crate::display::{Display, SizeInfo};
 use crate::event::SearchState;
 
 /// Minimum contrast between a fixed cursor color and the cell's background.
@@ -38,11 +38,20 @@ pub struct RenderableContent<'a> {
 }
 
 impl<'a> RenderableContent<'a> {
+    /// Collect the content of a terminal.
+    ///
+    /// The hint state is only supplied for the terminal the hints were started in. With
+    /// `cursor_hidden` or `ime_preedit` set, the terminal's cursor isn't shown.
+    #[allow(clippy::too_many_arguments)]
     pub fn new<T: EventListener>(
         config: &'a UiConfig,
-        display: &'a mut Display,
+        colors: &'a List,
+        size: &'a SizeInfo,
         term: &'a Term<T>,
         search_state: &'a mut SearchState,
+        hint_state: Option<&'a mut HintState>,
+        cursor_hidden: bool,
+        ime_preedit: bool,
     ) -> Self {
         let search = search_state.dfas().map(|dfas| HintMatches::visible_regex_matches(term, dfas));
         let focused_match = search_state.focused_match();
@@ -50,9 +59,9 @@ impl<'a> RenderableContent<'a> {
 
         // Find terminal cursor shape.
         let cursor_shape = if terminal_content.cursor.shape == CursorShape::Hidden
-            || display.cursor_hidden
+            || cursor_hidden
             || search_state.regex().is_some()
-            || display.ime.preedit().is_some()
+            || ime_preedit
         {
             CursorShape::Hidden
         } else if !term.is_focused && config.cursor.unfocused_hollow {
@@ -66,16 +75,17 @@ impl<'a> RenderableContent<'a> {
         let display_offset = terminal_content.display_offset;
         let cursor_point = term::point_to_viewport(display_offset, cursor_point).unwrap();
 
-        let hint = if display.hint_state.active() {
-            display.hint_state.update_matches(term);
-            Some(Hint::from(&display.hint_state))
-        } else {
-            None
+        let hint = match hint_state {
+            Some(hint_state) if hint_state.active() => {
+                hint_state.update_matches(term);
+                Some(Hint::from(&*hint_state))
+            },
+            _ => None,
         };
 
         Self {
-            colors: &display.colors,
-            size: &display.size_info,
+            colors,
+            size,
             cursor: RenderableCursor::new_hidden(),
             terminal_content,
             focused_match,
@@ -548,5 +558,91 @@ impl Deref for HintMatches<'_> {
 
     fn deref(&self) -> &Self::Target {
         self.matches.deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use alacritty_terminal::event::VoidListener;
+
+    /// Collect the cursor of a focused terminal with 10 columns and 5 lines.
+    fn cursor_shape(cursor_hidden: bool, ime_preedit: bool) -> CursorShape {
+        let config = UiConfig::default();
+        let colors = List::from(&config.colors);
+        let size = SizeInfo::new(100., 100., 10., 20., 0., 0., false);
+        let mut search_state = SearchState::default();
+
+        let mut term = Term::new(config.term_options(), &size, VoidListener);
+        term.is_focused = true;
+
+        let mut content = RenderableContent::new(
+            &config,
+            &colors,
+            &size,
+            &term,
+            &mut search_state,
+            None,
+            cursor_hidden,
+            ime_preedit,
+        );
+        while content.next().is_some() {}
+
+        content.cursor().shape()
+    }
+
+    #[test]
+    fn cursor_is_hidden_while_blinking_or_composing() {
+        assert_eq!(cursor_shape(false, false), CursorShape::Block);
+
+        // The cursor of a pane is hidden by its own blinking state.
+        assert_eq!(cursor_shape(true, false), CursorShape::Hidden);
+
+        // The preedit text replaces the cursor.
+        assert_eq!(cursor_shape(false, true), CursorShape::Hidden);
+        assert_eq!(cursor_shape(true, true), CursorShape::Hidden);
+    }
+
+    #[test]
+    fn hints_are_only_updated_for_their_own_terminal() {
+        let config = UiConfig::default();
+        let colors = List::from(&config.colors);
+        let size = SizeInfo::new(100., 100., 10., 20., 0., 0., false);
+        let term = Term::new(config.term_options(), &size, VoidListener);
+
+        let mut hint_state = HintState::new("abc");
+        hint_state.start(config.hints.enabled[0].clone());
+
+        // Hints which were started in another terminal are neither shown nor changed.
+        let mut search_state = SearchState::default();
+        let content = RenderableContent::new(
+            &config,
+            &colors,
+            &size,
+            &term,
+            &mut search_state,
+            None,
+            false,
+            false,
+        );
+        assert!(content.hint.is_none());
+        drop(content);
+        assert!(hint_state.active());
+
+        // The hints are stopped by their own terminal, since it has nothing matching them.
+        let content = RenderableContent::new(
+            &config,
+            &colors,
+            &size,
+            &term,
+            &mut search_state,
+            Some(&mut hint_state),
+            false,
+            false,
+        );
+        assert!(content.hint.is_some());
+        drop(content);
+        assert!(!hint_state.active());
     }
 }

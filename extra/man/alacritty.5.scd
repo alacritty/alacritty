@@ -852,19 +852,34 @@ _https://docs.rs/winit/latest/winit/keyboard/enum.Key.html#variant.Dead_
 			Spawn a new instance of Alacritty.
 		*CreateNewWindow*
 			Create a new Alacritty window.
+		*SplitRight*
+			Split the focused pane of the current window in half, placing a new
+			pane on its right. Panes are independent terminals shown side by
+			side in one window, each with its own shell and size. The new pane
+			runs the shell set in _terminal.shell_ and receives the focus.
+			Nothing happens if either half would be smaller than 10 columns by
+			3 lines. While a window is split, every pane has a thin frame which
+			uses _colors.normal.blue_ for the focused pane, and the mouse only
+			works in the focused pane.
+		*SplitDown*
+			Split the focused pane like _SplitRight_, placing the new pane below
+			it.
 		*CreateNewPane*
-			Create a new pane in the current window and switch to it. Panes are
-			independent terminals sharing one window, only the active pane is
-			displayed. The new pane runs the shell set in _terminal.shell_.
+			Split the focused pane along its longer side, like _SplitRight_ if
+			it is wider than it is high and like _SplitDown_ otherwise. This
+			action has no default binding.
 		*FocusNextPane*
-			Switch to the next pane of the current window, or to the first pane
-			when the last one is active.
+			Focus the next pane of the current window, or the first pane when
+			the last one is focused. Panes are ordered the way they appear in
+			the window, with the panes on the left or at the top of a split
+			coming before the ones on its right or at its bottom.
 		*FocusPreviousPane*
-			Switch to the previous pane of the current window, or to the last
-			pane when the first one is active.
+			Focus the previous pane of the current window, or the last pane when
+			the first one is focused.
 		*ClosePane*
-			Close the active pane of the current window, terminating its shell.
-			Closing the last pane closes the window.
+			Close the focused pane of the current window, terminating its shell.
+			Its area is taken over by the pane or panes on the other side of its
+			split. Closing the last pane closes the window.
 		*ToggleFullscreen*
 			Toggle fullscreen.
 		*ToggleMaximized*

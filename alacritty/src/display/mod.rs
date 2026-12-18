@@ -13,10 +13,9 @@ use glutin::context::{NotCurrentContext, PossiblyCurrentContext};
 use glutin::display::GetGlDisplay;
 use glutin::error::ErrorKind;
 use glutin::prelude::*;
-use glutin::surface::{Surface, SwapInterval, WindowSurface};
+use glutin::surface::{Rect as DamageRect, Surface, SwapInterval, WindowSurface};
 
 use log::{debug, info};
-use parking_lot::MutexGuard;
 use serde::{Deserialize, Serialize};
 use winit::dpi::PhysicalSize;
 use winit::keyboard::ModifiersState;
@@ -26,10 +25,10 @@ use winit::window::CursorIcon;
 use crossfont::{Rasterize, Rasterizer, Size as FontSize};
 use unicode_width::UnicodeWidthChar;
 
-use alacritty_terminal::event::{EventListener, OnResize, WindowSize};
+use alacritty_terminal::event::{EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions as TermDimensions;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
-use alacritty_terminal::selection::Selection;
+use alacritty_terminal::selection::{Selection, SelectionRange};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{
     self, LineDamageBounds, MIN_COLUMNS, MIN_SCREEN_LINES, Term, TermDamage, TermMode,
@@ -42,16 +41,17 @@ use crate::config::font::Font;
 use crate::config::window::Dimensions;
 #[cfg(not(windows))]
 use crate::config::window::StartupMode;
-use crate::display::bell::VisualBell;
 use crate::display::color::{List, Rgb};
-use crate::display::content::{RenderableContent, RenderableCursor};
+use crate::display::content::{RenderableCell, RenderableContent, RenderableCursor};
 use crate::display::cursor::IntoRects;
-use crate::display::damage::{DamageTracker, damage_y_to_viewport_y};
+use crate::display::damage::damage_y_to_viewport_y;
 use crate::display::hint::{HintMatch, HintState};
 use crate::display::meter::Meter;
 use crate::display::window::Window;
 use crate::event::{Event, EventType, Mouse, SearchState};
-use crate::message_bar::{MessageBuffer, MessageType};
+use crate::layout::{Layout, Rect, frame_thickness};
+use crate::message_bar::{Message, MessageType};
+use crate::pane::PaneId;
 use crate::renderer::rects::{RenderLine, RenderLines, RenderRect};
 use crate::renderer::{self, GlyphCache, Renderer, platform};
 use crate::scheduler::{Scheduler, TimerId, Topic};
@@ -65,7 +65,14 @@ pub mod window;
 
 mod bell;
 mod damage;
+mod frame;
 mod meter;
+mod view;
+
+pub use view::{GridMetrics, PaneView, new_pane_size_info, pane_is_drawn, pane_size_info};
+
+use frame::FrameColors;
+use view::{pane_is_clipped, presents_damage};
 
 /// Label for the forward terminal search bar.
 const FORWARD_SEARCH_LABEL: &str = "Search: ";
@@ -338,10 +345,30 @@ impl DisplayUpdate {
     }
 }
 
+/// Content of a pane, which was collected for drawing it while its terminal was locked.
+pub struct PaneFrame {
+    cells: Vec<RenderableCell>,
+    cursor: RenderableCursor,
+    cursor_point: Point,
+    vi_cursor_point: Option<Point>,
+    selection_range: Option<SelectionRange>,
+    foreground_color: Rgb,
+    background_color: Rgb,
+    display_offset: usize,
+    total_lines: usize,
+}
+
 /// The display wraps a window, font rasterizer, and GPU renderer.
+///
+/// The state for displaying the terminals of the window's panes is stored in their [`PaneView`].
+/// The state of the hints and the IME is shared by all panes and only valid for the active one.
 pub struct Display {
     pub window: Window,
 
+    /// Size of the window.
+    ///
+    /// The terminals are sized by their [`PaneView`], so the number of columns and lines must not
+    /// be used for anything.
     pub size_info: SizeInfo,
 
     /// Hint highlighted by the mouse.
@@ -349,17 +376,7 @@ pub struct Display {
     /// Frames since hint highlight was created.
     highlighted_hint_age: usize,
 
-    /// Hint highlighted by the vi mode cursor.
-    pub vi_highlighted_hint: Option<HintMatch>,
-    /// Frames since hint highlight was created.
-    vi_highlighted_hint_age: usize,
-
     pub raw_window_handle: RawWindowHandle,
-
-    /// UI cursor visibility for blinking.
-    pub cursor_hidden: bool,
-
-    pub visual_bell: VisualBell,
 
     /// Mapped RGB values for each terminal color.
     pub colors: List,
@@ -379,14 +396,20 @@ pub struct Display {
     /// The state of the timer for frame scheduling.
     pub frame_timer: FrameTimer,
 
-    /// Damage tracker for the given display.
-    pub damage_tracker: DamageTracker,
-
     /// Font size used by the window.
     pub font_size: FontSize,
 
     // Mouse point position when highlighting hints.
     hint_mouse_point: Option<Point>,
+
+    /// Cell size and padding the window's size was computed with.
+    grid_metrics: GridMetrics,
+
+    /// Whether all panes must be fully damaged with the next frame.
+    full_damage: bool,
+
+    /// Whether the frame which is drawn currently shows more than one pane.
+    is_split: bool,
 
     renderer: ManuallyDrop<Renderer>,
     renderer_preference: Option<RendererPreference>,
@@ -448,15 +471,15 @@ impl Display {
         let viewport_size = window.inner_size();
 
         // Create new size with at least one column and row.
-        let size_info = SizeInfo::new(
-            viewport_size.width as f32,
-            viewport_size.height as f32,
+        let grid_metrics = GridMetrics {
             cell_width,
             cell_height,
-            padding.0,
-            padding.1,
-            config.window.dynamic_padding && config.window.dimensions().is_none(),
-        );
+            padding_x: padding.0,
+            padding_y: padding.1,
+            dynamic_padding: config.window.dynamic_padding && config.window.dimensions().is_none(),
+        };
+        let size_info =
+            grid_metrics.size_info(viewport_size.width as f32, viewport_size.height as f32);
 
         info!("Cell size: {cell_width} x {cell_height}");
         info!("Padding: {} x {}", size_info.padding_x(), size_info.padding_y());
@@ -506,9 +529,6 @@ impl Display {
 
         let hint_state = HintState::new(config.hints.alphabet());
 
-        let mut damage_tracker = DamageTracker::new(size_info.screen_lines(), size_info.columns());
-        damage_tracker.debug = config.debug.highlight_damage;
-
         // Disable vsync.
         if let Err(err) = surface.set_swap_interval(&context, SwapInterval::DontWait) {
             info!("Failed to disable vsync: {err}");
@@ -516,27 +536,25 @@ impl Display {
 
         Ok(Self {
             context: ManuallyDrop::new(context),
-            visual_bell: VisualBell::from(&config.bell),
             renderer: ManuallyDrop::new(renderer),
             renderer_preference: config.debug.renderer,
             surface: ManuallyDrop::new(surface),
             colors: List::from(&config.colors),
             frame_timer: FrameTimer::new(),
             raw_window_handle,
-            damage_tracker,
+            grid_metrics,
             glyph_cache,
             hint_state,
             size_info,
             font_size,
             window,
             pending_renderer_update: Default::default(),
-            vi_highlighted_hint_age: Default::default(),
             highlighted_hint_age: Default::default(),
-            vi_highlighted_hint: Default::default(),
             highlighted_hint: Default::default(),
             hint_mouse_point: Default::default(),
             pending_update: Default::default(),
-            cursor_hidden: Default::default(),
+            full_damage: Default::default(),
+            is_split: Default::default(),
             meter: Default::default(),
             ime: Default::default(),
         })
@@ -599,23 +617,22 @@ impl Display {
         self.renderer.resize(&self.size_info);
 
         self.reset_glyph_cache();
-        self.damage_tracker.frame().mark_fully_damaged();
+        self.full_damage = true;
 
         debug!("Recovered window {:?} from gpu reset", self.window.id());
     }
 
-    fn swap_buffers(&self) {
+    /// Swap the buffers of the window's surface.
+    ///
+    /// With damage supplied, only these parts of the window are presented.
+    fn swap_buffers(&self, _damage: Option<&[DamageRect]>) {
         #[allow(clippy::single_match)]
-        let res = match (self.surface.deref(), &self.context.deref()) {
+        let res = match (self.surface.deref(), &self.context.deref(), _damage) {
             #[cfg(not(any(target_os = "macos", windows)))]
-            (Surface::Egl(surface), PossiblyCurrentContext::Egl(context))
-                if matches!(self.raw_window_handle, RawWindowHandle::Wayland(_))
-                    && !self.damage_tracker.debug =>
-            {
-                let damage = self.damage_tracker.shape_frame_damage(self.size_info.into());
-                surface.swap_buffers_with_damage(context, &damage)
+            (Surface::Egl(surface), PossiblyCurrentContext::Egl(context), Some(damage)) => {
+                surface.swap_buffers_with_damage(context, damage)
             },
-            (surface, context) => surface.swap_buffers(context),
+            (surface, context, _) => surface.swap_buffers(context),
         };
         if let Err(err) = res {
             debug!("error calling swap_buffers: {err}");
@@ -647,17 +664,10 @@ impl Display {
     // XXX: this function must not call to any `OpenGL` related tasks. Renderer updates are
     // performed in [`Self::process_renderer_update`] right before drawing.
     //
-    /// Process update events.
-    pub fn handle_update<T>(
-        &mut self,
-        terminal: &mut Term<T>,
-        pty_resize_handle: &mut dyn OnResize,
-        message_buffer: &MessageBuffer,
-        search_state: &mut SearchState,
-        config: &UiConfig,
-    ) where
-        T: EventListener,
-    {
+    /// Process update events of the window.
+    ///
+    /// The panes of the window have to be updated afterwards, see [`PaneView::update`].
+    pub fn handle_update(&mut self, config: &UiConfig) {
         let pending_update = mem::take(&mut self.pending_update);
 
         let (mut cell_width, mut cell_height) =
@@ -676,9 +686,9 @@ impl Display {
 
             info!("Cell size: {cell_width} x {cell_height}");
 
-            // Mark entire terminal as damaged since glyph size could change without cell size
+            // Mark all terminals as damaged since glyph size could change without cell size
             // changes.
-            self.damage_tracker.frame().mark_fully_damaged();
+            self.full_damage = true;
         }
 
         let (mut width, mut height) = (self.size_info.width(), self.size_info.height());
@@ -689,51 +699,61 @@ impl Display {
 
         let padding = config.window.padding(self.window.scale_factor as f32);
 
-        let mut new_size = SizeInfo::new(
-            width,
-            height,
+        self.grid_metrics = GridMetrics {
             cell_width,
             cell_height,
-            padding.0,
-            padding.1,
-            config.window.dynamic_padding,
-        );
-
-        // Update number of column/lines in the viewport.
-        let search_active = search_state.history_index.is_some();
-        let message_bar_lines = message_buffer.message().map_or(0, |m| m.text(&new_size).len());
-        let search_lines = usize::from(search_active);
-        new_size.reserve_lines(message_bar_lines + search_lines);
+            padding_x: padding.0,
+            padding_y: padding.1,
+            dynamic_padding: config.window.dynamic_padding,
+        };
+        let new_size = self.grid_metrics.size_info(width, height);
 
         // Update resize increments.
         if config.window.resize_increments {
             self.window.set_resize_increments(PhysicalSize::new(cell_width, cell_height));
         }
 
-        // Resize when terminal when its dimensions have changed.
-        if self.size_info.screen_lines() != new_size.screen_lines
-            || self.size_info.columns() != new_size.columns()
-        {
-            // Resize PTY.
-            pty_resize_handle.on_resize(new_size.into());
-
-            // Resize terminal.
-            terminal.resize(new_size);
-
-            // Resize damage tracking.
-            self.damage_tracker.resize(new_size.screen_lines(), new_size.columns());
-        }
-
         // Check if dimensions have changed.
         if new_size != self.size_info {
-            // Queue renderer update.
-            let renderer_update = self.pending_renderer_update.get_or_insert(Default::default());
-            renderer_update.resize = true;
-
-            // Clear focused search match.
-            search_state.clear_focused_match();
+            self.queue_renderer_resize();
         }
         self.size_info = new_size;
+    }
+
+    /// Resize the renderer before the next frame is drawn.
+    pub fn queue_renderer_resize(&mut self) {
+        let renderer_update = self.pending_renderer_update.get_or_insert(Default::default());
+        renderer_update.resize = true;
+    }
+
+    /// Cell size and padding for the terminals of the window's panes.
+    pub fn grid_metrics(&self) -> GridMetrics {
+        self.grid_metrics
+    }
+
+    /// Area of the window which is covered by its panes.
+    pub fn pane_area(&self) -> Rect {
+        Rect::new(0, 0, self.size_info.width() as u32, self.size_info.height() as u32)
+    }
+
+    /// Thickness of the frame around the panes of a split window.
+    pub fn pane_frame(&self) -> u32 {
+        frame_thickness(self.window.scale_factor)
+    }
+
+    /// Rectangles of the panes arranged by a layout, in visual order.
+    pub fn pane_rects(&self, layout: &Layout) -> Vec<(PaneId, Rect)> {
+        layout.rects(self.pane_area(), self.pane_frame())
+    }
+
+    /// Rectangle of a pane arranged by a layout.
+    pub fn pane_rect(&self, layout: &Layout, pane_id: PaneId) -> Option<Rect> {
+        layout.rect(self.pane_area(), self.pane_frame(), pane_id)
+    }
+
+    /// Damage all panes entirely with the next frame.
+    pub fn damage_all_panes(&mut self) {
+        self.full_damage = true;
     }
 
     // NOTE: Renderer updates are split off, since platforms like Wayland require resize and other
@@ -767,24 +787,55 @@ impl Display {
         info!("Width: {}, Height: {}", self.size_info.width(), self.size_info.height());
     }
 
-    /// Draw the screen.
+    /// Start drawing a frame.
     ///
-    /// A reference to Term whose state is being drawn must be provided.
+    /// This must be called before the first pane of the frame is drawn, with `is_split`
+    /// telling if the frame shows more than one pane.
+    pub fn begin_frame(&mut self, config: &UiConfig, is_split: bool) {
+        // Make sure this window's OpenGL context is active.
+        self.make_current();
+
+        self.is_split = is_split;
+
+        // The panes of a split window only clear their own rectangles, which don't cover the
+        // frames around them.
+        if is_split {
+            let background = config.colors.primary.background;
+            self.renderer.clear_window(background, config.window_opacity());
+        }
+    }
+
+    /// Collect the content of a pane for drawing it.
     ///
-    /// This call may block if vsync is enabled.
-    pub fn draw<T: EventListener>(
+    /// This is the only step of drawing a pane which requires its terminal, so its lock should be
+    /// released right afterwards.
+    ///
+    /// The hints and the IME are only applied to the active pane.
+    pub fn collect_pane<T: EventListener>(
         &mut self,
-        mut terminal: MutexGuard<'_, Term<T>>,
-        scheduler: &mut Scheduler,
-        message_buffer: &MessageBuffer,
-        config: &UiConfig,
+        terminal: &mut Term<T>,
+        view: &mut PaneView,
         search_state: &mut SearchState,
-    ) {
+        config: &UiConfig,
+        is_active: bool,
+    ) -> PaneFrame {
+        let hint_state = if is_active { Some(&mut self.hint_state) } else { None };
+        let ime_preedit = is_active && self.ime.preedit().is_some();
+
         // Collect renderable content before the terminal is dropped.
-        let mut content = RenderableContent::new(config, self, &terminal, search_state);
-        let mut grid_cells = Vec::new();
+        let mut content = RenderableContent::new(
+            config,
+            &self.colors,
+            view.size_info(),
+            terminal,
+            search_state,
+            hint_state,
+            view.cursor_hidden,
+            ime_preedit,
+        );
+        let mut cells = Vec::new();
         for cell in &mut content {
-            grid_cells.push(cell);
+            cells.push(cell);
         }
         let selection_range = content.selection_range();
         let foreground_color = content.color(NamedColor::Foreground as usize);
@@ -794,53 +845,139 @@ impl Display {
 
         let cursor_point = terminal.grid().cursor.point;
         let total_lines = terminal.grid().total_lines();
-        let metrics = self.glyph_cache.font_metrics();
-        let size_info = self.size_info;
 
         let vi_mode = terminal.mode().contains(TermMode::VI);
         let vi_cursor_point = if vi_mode { Some(terminal.vi_mode_cursor.point) } else { None };
 
+        // Nothing of the previous frame can be reused after changes affecting the entire window.
+        if self.full_damage {
+            view.damage_tracker.frame().mark_fully_damaged();
+        }
+
         // Add damage from the terminal.
         match terminal.damage() {
-            TermDamage::Full => self.damage_tracker.frame().mark_fully_damaged(),
+            TermDamage::Full => view.damage_tracker.frame().mark_fully_damaged(),
             TermDamage::Partial(damaged_lines) => {
                 for damage in damaged_lines {
-                    self.damage_tracker.frame().damage_line(damage);
+                    view.damage_tracker.frame().damage_line(damage);
                 }
             },
         }
         terminal.reset_damage();
 
-        // Drop terminal as early as possible to free lock.
-        drop(terminal);
+        PaneFrame {
+            cells,
+            cursor,
+            cursor_point,
+            vi_cursor_point,
+            selection_range,
+            foreground_color,
+            background_color,
+            display_offset,
+            total_lines,
+        }
+    }
+
+    /// Draw a pane with the content collected by [`Self::collect_pane`].
+    ///
+    /// The message is the one shown by the pane, which is `None` unless the pane hosts the
+    /// window's message bar.
+    ///
+    /// Nothing outside of the pane's rectangle is changed, so the panes of a window can be drawn
+    /// in any order.
+    pub fn draw_pane(
+        &mut self,
+        frame: PaneFrame,
+        view: &mut PaneView,
+        search_state: &SearchState,
+        message: Option<&Message>,
+        config: &UiConfig,
+        is_active: bool,
+    ) {
+        // The pane of a window which isn't split is drawn like a window without panes.
+        if !pane_is_clipped(self.is_split, view.rect(), self.pane_area()) {
+            self.draw_pane_content(frame, view, search_state, message, config, is_active);
+            return;
+        }
+
+        let window_height = self.size_info.height() as u32;
+        if self.renderer.begin_pane(view.rect(), view.size_info(), window_height) {
+            self.draw_pane_content(frame, view, search_state, message, config, is_active);
+        } else {
+            // Without room for its content, only the background of the pane is drawn.
+            self.renderer.clear(frame.background_color, config.window_opacity());
+            view.mark_undrawn();
+        }
+
+        // Restore the state for drawing to the entire window, so neither the next pane nor the
+        // frames around the panes are drawn with the clipping or projection of this pane.
+        self.renderer.end_pane(&self.size_info);
+    }
+
+    /// Draw the frames around the panes of a split window.
+    ///
+    /// The frames are drawn to the space the layout keeps free of the panes' content, so this
+    /// can be called once all panes were drawn. The frame of the active pane is highlighted.
+    pub fn draw_pane_frames(&mut self, layout: &Layout, active_pane: PaneId, config: &UiConfig) {
+        let tiles = layout.tiles(self.pane_area());
+        let colors = FrameColors::new(config);
+        let rects = frame::frame_rects(&tiles, active_pane, self.pane_frame(), colors);
+
+        let metrics = self.glyph_cache.font_metrics();
+        self.renderer.draw_rects(&self.size_info, &metrics, rects);
+    }
+
+    /// Draw the content of a pane to the rectangle the renderer was prepared for.
+    fn draw_pane_content(
+        &mut self,
+        frame: PaneFrame,
+        view: &mut PaneView,
+        search_state: &SearchState,
+        message: Option<&Message>,
+        config: &UiConfig,
+        is_active: bool,
+    ) {
+        let PaneFrame {
+            cells,
+            cursor,
+            cursor_point,
+            vi_cursor_point,
+            selection_range,
+            foreground_color,
+            background_color,
+            display_offset,
+            total_lines,
+        } = frame;
+
+        let metrics = self.glyph_cache.font_metrics();
+        let size_info = *view.size_info();
 
         // Invalidate highlighted hints if grid has changed.
-        self.validate_hint_highlights(display_offset);
+        self.validate_hint_highlights(view, display_offset, is_active);
 
         // Add damage from alacritty's UI elements overlapping terminal.
 
-        let requires_full_damage = self.visual_bell.intensity() != 0.
-            || self.hint_state.active()
+        let requires_full_damage = view.visual_bell.intensity() != 0.
+            || (is_active && self.hint_state.active())
             || search_state.regex().is_some();
         if requires_full_damage {
-            self.damage_tracker.frame().mark_fully_damaged();
-            self.damage_tracker.next_frame().mark_fully_damaged();
+            view.damage_tracker.frame().mark_fully_damaged();
+            view.damage_tracker.next_frame().mark_fully_damaged();
         }
 
         let vi_cursor_viewport_point =
             vi_cursor_point.and_then(|cursor| term::point_to_viewport(display_offset, cursor));
-        self.damage_tracker.damage_vi_cursor(vi_cursor_viewport_point);
-        self.damage_tracker.damage_selection(selection_range, display_offset);
-
-        // Make sure this window's OpenGL context is active.
-        self.make_current();
+        view.damage_tracker.damage_vi_cursor(vi_cursor_viewport_point);
+        view.damage_tracker.damage_selection(selection_range, display_offset);
 
         self.renderer.clear(background_color, config.window_opacity());
         let mut lines = RenderLines::new();
 
+        // The hint highlighted by the mouse belongs to the active pane.
+        let highlighted_hint = if is_active { &self.highlighted_hint } else { &None };
+
         // Optimize loop hint comparator.
-        let has_highlighted_hint =
-            self.highlighted_hint.is_some() || self.vi_highlighted_hint.is_some();
+        let has_highlighted_hint = highlighted_hint.is_some() || view.vi_highlighted_hint.is_some();
 
         // Draw grid.
         {
@@ -851,11 +988,10 @@ impl Display {
             self.renderer.set_viewport(&size_info);
 
             let glyph_cache = &mut self.glyph_cache;
-            let highlighted_hint = &self.highlighted_hint;
-            let vi_highlighted_hint = &self.vi_highlighted_hint;
-            let damage_tracker = &mut self.damage_tracker;
+            let vi_highlighted_hint = &view.vi_highlighted_hint;
+            let damage_tracker = &mut view.damage_tracker;
 
-            let cells = grid_cells.into_iter().map(|mut cell| {
+            let cells = cells.into_iter().map(|mut cell| {
                 // Underline hints hovered by mouse or vi mode cursor.
                 if has_highlighted_hint {
                     let point = term::viewport_to_point(display_offset, cell.point);
@@ -886,17 +1022,17 @@ impl Display {
             let obstructed_column = Some(vi_cursor_point)
                 .filter(|point| point.line == -(display_offset as i32))
                 .map(|point| point.column);
-            self.draw_line_indicator(config, total_lines, obstructed_column, line);
+            self.draw_line_indicator(view, config, total_lines, obstructed_column, line);
         } else if search_state.regex().is_some() {
             // Show current display offset in vi-less search to indicate match position.
-            self.draw_line_indicator(config, total_lines, None, display_offset);
+            self.draw_line_indicator(view, config, total_lines, None, display_offset);
         };
 
         // Draw cursor.
         rects.extend(cursor.rects(&size_info, config.cursor.thickness()));
 
         // Push visual bell after url/underline/strikeout rects.
-        let visual_bell_intensity = self.visual_bell.intensity();
+        let visual_bell_intensity = view.visual_bell.intensity();
         if visual_bell_intensity != 0. {
             let visual_bell_rect = RenderRect::new(
                 0.,
@@ -920,14 +1056,14 @@ impl Display {
                 let search_text = Self::format_search(regex, search_label, size_info.columns());
 
                 // Render the search bar.
-                self.draw_search(config, &search_text);
+                self.draw_search(&size_info, config, &search_text);
 
                 // Draw search bar cursor.
                 let line = size_info.screen_lines();
                 let column = Column(search_text.chars().count() - 1);
 
                 // Add cursor to search bar if IME is not active.
-                if self.ime.preedit().is_none() {
+                if !is_active || self.ime.preedit().is_none() {
                     let fg = config.colors.footer_bar_foreground();
                     let shape = CursorShape::Underline;
                     let cursor_width = NonZeroU32::new(1).unwrap();
@@ -939,7 +1075,7 @@ impl Display {
                 Some(Point::new(line, column))
             },
             None => {
-                let num_lines = self.size_info.screen_lines();
+                let num_lines = size_info.screen_lines();
                 match vi_cursor_viewport_point {
                     None => term::point_to_viewport(display_offset, cursor_point)
                         .filter(|point| point.line < num_lines),
@@ -949,7 +1085,7 @@ impl Display {
         };
 
         // Handle IME.
-        if self.ime.is_enabled() {
+        if is_active && self.ime.is_enabled() {
             if let Some(point) = ime_position {
                 let (fg, bg) = if search_state.regex().is_some() {
                     (config.colors.footer_bar_foreground(), config.colors.footer_bar_background())
@@ -957,11 +1093,11 @@ impl Display {
                     (foreground_color, background_color)
                 };
 
-                self.draw_ime_preview(point, fg, bg, &mut rects, config);
+                self.draw_ime_preview(view, point, fg, bg, &mut rects, config);
             }
         }
 
-        if let Some(message) = message_buffer.message() {
+        if let Some(message) = message {
             let search_offset = usize::from(search_state.regex().is_some());
             let text = message.text(&size_info);
 
@@ -984,7 +1120,7 @@ impl Display {
             rects.push(message_bar_rect);
 
             // Always damage message bar, since it could have messages of the same size in it.
-            self.damage_tracker.frame().add_viewport_rect(&size_info, x, y as i32, width, height);
+            view.damage_tracker.frame().add_viewport_rect(&size_info, x, y as i32, width, height);
 
             // Draw rectangles.
             self.renderer.draw_rects(&size_info, &metrics, rects);
@@ -1008,27 +1144,49 @@ impl Display {
             self.renderer.draw_rects(&size_info, &metrics, rects);
         }
 
-        self.draw_render_timer(config);
+        // The render timer is only shown once per window.
+        if is_active {
+            self.draw_render_timer(view, config);
+        }
 
         // Draw hyperlink uri preview.
         if has_highlighted_hint {
             let cursor_point = vi_cursor_point.or(Some(cursor_point));
-            self.draw_hyperlink_preview(config, cursor_point, display_offset);
+            self.draw_hyperlink_preview(view, config, cursor_point, display_offset, is_active);
         }
+    }
 
+    /// Present the frame.
+    ///
+    /// The views must be the ones of all panes which were drawn since [`Self::begin_frame`].
+    ///
+    /// This call may block if vsync is enabled.
+    pub fn end_frame(&mut self, scheduler: &mut Scheduler, views: &mut [&mut PaneView]) {
         // Notify winit that we're about to present.
         self.window.pre_present_notify();
 
+        let debug_damage = views.iter().any(|view| view.damage_tracker.debug);
+        let is_wayland = matches!(self.raw_window_handle, RawWindowHandle::Wayland(_));
+
+        // Collect the damage of all panes, which is only used for debugging and on Wayland.
+        let mut damage = Vec::new();
+        if debug_damage || is_wayland {
+            let window_height = self.size_info.height() as u32;
+            for view in views.iter() {
+                damage.append(&mut view.frame_damage(window_height));
+            }
+        }
+
         // Highlight damage for debugging.
-        if self.damage_tracker.debug {
-            let damage = self.damage_tracker.shape_frame_damage(self.size_info.into());
-            let mut rects = Vec::with_capacity(damage.len());
-            self.highlight_damage(&mut rects);
+        if debug_damage {
+            let metrics = self.glyph_cache.font_metrics();
+            let rects = self.highlight_damage(&damage);
             self.renderer.draw_rects(&self.size_info, &metrics, rects);
         }
 
         // Clearing debug highlights from the previous frame requires full redraw.
-        self.swap_buffers();
+        let presents_damage = presents_damage(is_wayland, debug_damage, self.is_split);
+        self.swap_buffers(presents_damage.then_some(damage.as_slice()));
 
         if matches!(self.raw_window_handle, RawWindowHandle::Xcb(_) | RawWindowHandle::Xlib(_)) {
             // On X11 `swap_buffers` does not block for vsync. However the next OpenGl command
@@ -1039,32 +1197,33 @@ impl Display {
 
         // XXX: Request the new frame after swapping buffers, so the
         // time to finish OpenGL operations is accounted for in the timeout.
-        if !matches!(self.raw_window_handle, RawWindowHandle::Wayland(_)) {
+        if !is_wayland {
             self.request_frame(scheduler);
         }
 
-        self.damage_tracker.swap_damage();
+        for view in views.iter_mut() {
+            view.damage_tracker.swap_damage();
+        }
+        self.full_damage = false;
     }
 
-    /// Reset all state which is only valid for the terminal drawn last.
+    /// Reset all state which is only valid for the pane which was active last.
     ///
-    /// This must be called before a different terminal is drawn by this display.
+    /// This must be called before a different pane becomes the active one.
     pub fn reset_terminal_state(&mut self) {
+        self.clear_hints();
+        self.ime.set_preedit(None);
+    }
+
+    /// Clear all hints, which refer to the cells of the active pane's terminal.
+    pub fn clear_hints(&mut self) {
         self.hint_state.stop();
         self.highlighted_hint = None;
-        self.vi_highlighted_hint = None;
         self.hint_mouse_point = None;
-        self.ime.set_preedit(None);
-        self.cursor_hidden = false;
-
-        // Nothing of the previous frame can be reused.
-        self.damage_tracker.frame().mark_fully_damaged();
     }
 
     /// Update to a new configuration.
     pub fn update_config(&mut self, config: &UiConfig) {
-        self.damage_tracker.debug = config.debug.highlight_damage;
-        self.visual_bell.update_config(&config.bell);
         self.colors = List::from(&config.colors);
     }
 
@@ -1073,6 +1232,7 @@ impl Display {
     /// This will return whether the highlighted hints changed.
     pub fn update_highlighted_hints<T>(
         &mut self,
+        view: &mut PaneView,
         term: &Term<T>,
         config: &UiConfig,
         mouse: &Mouse,
@@ -1086,13 +1246,13 @@ impl Display {
         } else {
             None
         };
-        let mut dirty = vi_highlighted_hint != self.vi_highlighted_hint;
-        self.vi_highlighted_hint = vi_highlighted_hint;
-        self.vi_highlighted_hint_age = 0;
+        let mut dirty = vi_highlighted_hint != view.vi_highlighted_hint;
+        view.vi_highlighted_hint = vi_highlighted_hint;
+        view.vi_highlighted_hint_age = 0;
 
         // Force full redraw if the vi mode highlight was cleared.
         if dirty {
-            self.damage_tracker.frame().mark_fully_damaged();
+            view.damage_tracker.frame().mark_fully_damaged();
         }
 
         // Abort if mouse highlighting conditions are not met.
@@ -1101,14 +1261,14 @@ impl Display {
             || !term.selection.as_ref().is_none_or(Selection::is_empty)
         {
             if self.highlighted_hint.take().is_some() {
-                self.damage_tracker.frame().mark_fully_damaged();
+                view.damage_tracker.frame().mark_fully_damaged();
                 dirty = true;
             }
             return dirty;
         }
 
         // Find highlighted hint at mouse position.
-        let point = mouse.point(&self.size_info, term.grid().display_offset());
+        let point = mouse.point(view.size_info(), view.rect(), term.grid().display_offset());
         let highlighted_hint = hint::highlighted_at(term, config, point, modifiers);
 
         // Update cursor shape.
@@ -1134,7 +1294,7 @@ impl Display {
 
         // Force full redraw if the mouse cursor highlight was changed.
         if mouse_highlight_dirty {
-            self.damage_tracker.frame().mark_fully_damaged();
+            view.damage_tracker.frame().mark_fully_damaged();
         }
 
         dirty
@@ -1143,22 +1303,25 @@ impl Display {
     #[inline(never)]
     fn draw_ime_preview(
         &mut self,
+        view: &mut PaneView,
         point: Point<usize>,
         fg: Rgb,
         bg: Rgb,
         rects: &mut Vec<RenderRect>,
         config: &UiConfig,
     ) {
+        let size_info = *view.size_info();
+
         let preedit = match self.ime.preedit() {
             Some(preedit) => preedit,
             None => {
                 // In case we don't have preedit, just set the popup point.
-                self.window.update_ime_position(point, &self.size_info);
+                self.window.update_ime_position(point, &size_info, view.rect());
                 return;
             },
         };
 
-        let num_cols = self.size_info.columns();
+        let num_cols = size_info.columns();
 
         // Get the visible preedit.
         let visible_text: String = match (preedit.cursor_byte_offset, preedit.cursor_end_offset) {
@@ -1185,25 +1348,18 @@ impl Display {
         let glyph_cache = &mut self.glyph_cache;
         let metrics = glyph_cache.font_metrics();
 
-        self.renderer.draw_string(
-            start,
-            fg,
-            bg,
-            visible_text.chars(),
-            &self.size_info,
-            glyph_cache,
-        );
+        self.renderer.draw_string(start, fg, bg, visible_text.chars(), &size_info, glyph_cache);
 
         // Damage preedit inside the terminal viewport.
-        if point.line < self.size_info.screen_lines() {
+        if point.line < size_info.screen_lines() {
             let damage = LineDamageBounds::new(start.line, 0, num_cols);
-            self.damage_tracker.frame().damage_line(damage);
-            self.damage_tracker.next_frame().damage_line(damage);
+            view.damage_tracker.frame().damage_line(damage);
+            view.damage_tracker.next_frame().damage_line(damage);
         }
 
         // Add underline for preedit text.
         let underline = RenderLine { start, end, color: fg };
-        rects.extend(underline.rects(Flags::UNDERLINE, &metrics, &self.size_info));
+        rects.extend(underline.rects(Flags::UNDERLINE, &metrics, &size_info));
 
         let ime_popup_point = match preedit.cursor_end_offset {
             Some(cursor_end_offset) => {
@@ -1221,13 +1377,13 @@ impl Display {
                 );
                 let cursor_point = Point::new(point.line, cursor_column);
                 let cursor = RenderableCursor::new(cursor_point, shape, fg, width);
-                rects.extend(cursor.rects(&self.size_info, config.cursor.thickness()));
+                rects.extend(cursor.rects(&size_info, config.cursor.thickness()));
                 cursor_point
             },
             _ => end,
         };
 
-        self.window.update_ime_position(ime_popup_point, &self.size_info);
+        self.window.update_ime_position(ime_popup_point, &size_info, view.rect());
     }
 
     /// Format search regex to account for the cursor and fullwidth characters.
@@ -1258,15 +1414,21 @@ impl Display {
     #[inline(never)]
     fn draw_hyperlink_preview(
         &mut self,
+        view: &mut PaneView,
         config: &UiConfig,
         cursor_point: Option<Point>,
         display_offset: usize,
+        is_active: bool,
     ) {
-        let num_cols = self.size_info.columns();
-        let uris: Vec<_> = self
-            .highlighted_hint
+        let size_info = *view.size_info();
+
+        // The hint highlighted by the mouse belongs to the active pane.
+        let highlighted_hint = if is_active { &self.highlighted_hint } else { &None };
+
+        let num_cols = size_info.columns();
+        let uris: Vec<_> = highlighted_hint
             .iter()
-            .chain(&self.vi_highlighted_hint)
+            .chain(&view.vi_highlighted_hint)
             .filter_map(|hint| hint.hyperlink().map(|hyperlink| hyperlink.uri()))
             .map(|uri| StrShortener::new(uri, num_cols, ShortenDirection::Right, Some(SHORTENER)))
             .collect();
@@ -1280,16 +1442,17 @@ impl Display {
 
         // Lines we shouldn't show preview on, because it'll obscure the highlighted hint.
         let mut protected_lines = Vec::with_capacity(max_protected_lines);
-        if self.size_info.screen_lines() > max_protected_lines {
+        if size_info.screen_lines() > max_protected_lines {
             // Prefer to show preview even when it'll likely obscure the highlighted hint, when
             // there's no place left for it.
-            protected_lines.push(self.hint_mouse_point.map(|point| point.line));
+            let hint_mouse_point = self.hint_mouse_point.filter(|_| is_active);
+            protected_lines.push(hint_mouse_point.map(|point| point.line));
             protected_lines.push(cursor_point.map(|point| point.line));
         }
 
         // Find the line in viewport we can draw preview on without obscuring protected lines.
-        let viewport_bottom = self.size_info.bottommost_line() - Line(display_offset as i32);
-        let viewport_top = viewport_bottom - (self.size_info.screen_lines() - 1);
+        let viewport_bottom = size_info.bottommost_line() - Line(display_offset as i32);
+        let viewport_top = viewport_bottom - (size_info.screen_lines() - 1);
         let uri_lines = (viewport_top.0..=viewport_bottom.0)
             .rev()
             .map(|line| Some(Line(line)))
@@ -1309,76 +1472,74 @@ impl Display {
         for (uri, point) in uris.into_iter().zip(uri_lines) {
             // Damage the uri preview.
             let damage = LineDamageBounds::new(point.line, point.column.0, num_cols);
-            self.damage_tracker.frame().damage_line(damage);
+            view.damage_tracker.frame().damage_line(damage);
 
             // Damage the uri preview for the next frame as well.
-            self.damage_tracker.next_frame().damage_line(damage);
+            view.damage_tracker.next_frame().damage_line(damage);
 
-            self.renderer.draw_string(point, fg, bg, uri, &self.size_info, &mut self.glyph_cache);
+            self.renderer.draw_string(point, fg, bg, uri, &size_info, &mut self.glyph_cache);
         }
     }
 
     /// Draw current search regex.
     #[inline(never)]
-    fn draw_search(&mut self, config: &UiConfig, text: &str) {
+    fn draw_search(&mut self, size_info: &SizeInfo, config: &UiConfig, text: &str) {
         // Assure text length is at least num_cols.
-        let num_cols = self.size_info.columns();
+        let num_cols = size_info.columns();
         let text = format!("{text:<num_cols$}");
 
-        let point = Point::new(self.size_info.screen_lines(), Column(0));
+        let point = Point::new(size_info.screen_lines(), Column(0));
 
         let fg = config.colors.footer_bar_foreground();
         let bg = config.colors.footer_bar_background();
 
-        self.renderer.draw_string(
-            point,
-            fg,
-            bg,
-            text.chars(),
-            &self.size_info,
-            &mut self.glyph_cache,
-        );
+        self.renderer.draw_string(point, fg, bg, text.chars(), size_info, &mut self.glyph_cache);
     }
 
     /// Draw render timer.
     #[inline(never)]
-    fn draw_render_timer(&mut self, config: &UiConfig) {
+    fn draw_render_timer(&mut self, view: &mut PaneView, config: &UiConfig) {
         if !config.debug.render_timer {
             return;
         }
 
+        let size_info = *view.size_info();
+
         let timing = format!("{:.3} usec", self.meter.average());
-        let point = Point::new(self.size_info.screen_lines().saturating_sub(2), Column(0));
+        let point = Point::new(size_info.screen_lines().saturating_sub(2), Column(0));
         let fg = config.colors.primary.background;
         let bg = config.colors.normal.red;
 
         // Damage render timer for current and next frame.
         let damage = LineDamageBounds::new(point.line, point.column.0, timing.len());
-        self.damage_tracker.frame().damage_line(damage);
-        self.damage_tracker.next_frame().damage_line(damage);
+        view.damage_tracker.frame().damage_line(damage);
+        view.damage_tracker.next_frame().damage_line(damage);
 
         let glyph_cache = &mut self.glyph_cache;
-        self.renderer.draw_string(point, fg, bg, timing.chars(), &self.size_info, glyph_cache);
+        self.renderer.draw_string(point, fg, bg, timing.chars(), &size_info, glyph_cache);
     }
 
     /// Draw an indicator for the position of a line in history.
     #[inline(never)]
     fn draw_line_indicator(
         &mut self,
+        view: &mut PaneView,
         config: &UiConfig,
         total_lines: usize,
         obstructed_column: Option<Column>,
         line: usize,
     ) {
-        let columns = self.size_info.columns();
+        let size_info = *view.size_info();
+
+        let columns = size_info.columns();
         let text = format!("[{}/{}]", line, total_lines - 1);
-        let column = Column(self.size_info.columns().saturating_sub(text.len()));
+        let column = Column(size_info.columns().saturating_sub(text.len()));
         let point = Point::new(0, column);
 
         // Damage the line indicator for current and next frame.
         let damage = LineDamageBounds::new(point.line, point.column.0, columns - 1);
-        self.damage_tracker.frame().damage_line(damage);
-        self.damage_tracker.next_frame().damage_line(damage);
+        view.damage_tracker.frame().damage_line(damage);
+        view.damage_tracker.next_frame().damage_line(damage);
 
         let colors = &config.colors;
         let fg = colors.line_indicator.foreground.unwrap_or(colors.primary.background);
@@ -1387,15 +1548,17 @@ impl Display {
         // Do not render anything if it would obscure the vi mode cursor.
         if obstructed_column.is_none_or(|obstructed_column| obstructed_column < column) {
             let glyph_cache = &mut self.glyph_cache;
-            self.renderer.draw_string(point, fg, bg, text.chars(), &self.size_info, glyph_cache);
+            self.renderer.draw_string(point, fg, bg, text.chars(), &size_info, glyph_cache);
         }
     }
 
-    /// Highlight damaged rects.
+    /// Highlight damaged rects of the window.
     ///
     /// This function is for debug purposes only.
-    fn highlight_damage(&self, render_rects: &mut Vec<RenderRect>) {
-        for damage_rect in &self.damage_tracker.shape_frame_damage(self.size_info.into()) {
+    fn highlight_damage(&self, damage: &[DamageRect]) -> Vec<RenderRect> {
+        let mut render_rects = Vec::with_capacity(damage.len());
+
+        for damage_rect in damage {
             let x = damage_rect.x as f32;
             let height = damage_rect.height as f32;
             let width = damage_rect.width as f32;
@@ -1404,18 +1567,28 @@ impl Display {
 
             render_rects.push(render_rect);
         }
+
+        render_rects
     }
 
     /// Check whether a hint highlight needs to be cleared.
-    fn validate_hint_highlights(&mut self, display_offset: usize) {
-        let frame = self.damage_tracker.frame();
-        let hints = [
-            (&mut self.highlighted_hint, &mut self.highlighted_hint_age, true),
-            (&mut self.vi_highlighted_hint, &mut self.vi_highlighted_hint_age, false),
-        ];
+    ///
+    /// The hint highlighted by the mouse belongs to the active pane.
+    fn validate_hint_highlights(
+        &mut self,
+        view: &mut PaneView,
+        display_offset: usize,
+        is_active: bool,
+    ) {
+        let num_lines = view.size_info().screen_lines();
+        let last_column = view.size_info().last_column();
 
-        let num_lines = self.size_info.screen_lines();
-        for (hint, hint_age, reset_mouse) in hints {
+        let frame = view.damage_tracker.frame();
+        let mouse_hint = (&mut self.highlighted_hint, &mut self.highlighted_hint_age, true);
+        let vi_hint = (&mut view.vi_highlighted_hint, &mut view.vi_highlighted_hint_age, false);
+        let hints = [is_active.then_some(mouse_hint), Some(vi_hint)];
+
+        for (hint, hint_age, reset_mouse) in hints.into_iter().flatten() {
             let (start, end) = match hint {
                 Some(hint) => (*hint.bounds().start(), *hint.bounds().end()),
                 None => continue,
@@ -1433,7 +1606,7 @@ impl Display {
                 .unwrap_or_default();
             let end = term::point_to_viewport(display_offset, end)
                 .filter(|point| point.line < num_lines)
-                .unwrap_or_else(|| Point::new(num_lines - 1, self.size_info.last_column()));
+                .unwrap_or_else(|| Point::new(num_lines - 1, last_column));
 
             // Clear invalidated hints.
             if frame.intersects(start, end) {

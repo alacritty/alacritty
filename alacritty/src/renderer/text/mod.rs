@@ -197,6 +197,22 @@ impl LoadGlyph for LoaderApi<'_> {
 }
 
 fn update_projection(u_projection: GLint, size: &SizeInfo) {
+    // Keep the previous projection if the terminal is smaller than its padding.
+    let [offset_x, offset_y, scale_x, scale_y] = match projection(size) {
+        Some(projection) => projection,
+        None => return,
+    };
+
+    unsafe {
+        gl::Uniform4f(u_projection, offset_x, offset_y, scale_x, scale_y);
+    }
+}
+
+/// Projection from the pixels of a terminal's cells to their viewport.
+///
+/// Returns the offset followed by the scale of both axes, or `None` if the terminal is smaller
+/// than its padding.
+fn projection(size: &SizeInfo) -> Option<[f32; 4]> {
     let width = size.width();
     let height = size.height();
     let padding_x = size.padding_x();
@@ -204,7 +220,7 @@ fn update_projection(u_projection: GLint, size: &SizeInfo) {
 
     // Bounds check.
     if (width as u32) < (2 * padding_x as u32) || (height as u32) < (2 * padding_y as u32) {
-        return;
+        return None;
     }
 
     // Compute scale and offset factors, from pixel to ndc space. Y is inverted.
@@ -215,7 +231,36 @@ fn update_projection(u_projection: GLint, size: &SizeInfo) {
     let offset_x = -1.;
     let offset_y = 1.;
 
-    unsafe {
-        gl::Uniform4f(u_projection, offset_x, offset_y, scale_x, scale_y);
+    Some([offset_x, offset_y, scale_x, scale_y])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_maps_cells_to_viewport() {
+        let size = SizeInfo::new(800., 600., 9., 18., 5., 3., false);
+
+        // This is the projection of a window without panes.
+        assert_eq!(projection(&size), Some([-1., 1., 2. / 790., -2. / 594.]));
+
+        // The position of a pane doesn't matter, since it is part of the viewport.
+        let size = SizeInfo::new(400., 300., 9., 18., 5., 3., false);
+        assert_eq!(projection(&size), Some([-1., 1., 2. / 390., -2. / 294.]));
+    }
+
+    #[test]
+    fn projection_requires_terminal_of_at_least_its_padding() {
+        let size_info = |width, height| SizeInfo::new(width, height, 9., 18., 5., 3., false);
+
+        assert_eq!(projection(&size_info(9., 600.)), None);
+        assert_eq!(projection(&size_info(800., 5.)), None);
+        assert_eq!(projection(&size_info(1., 1.)), None);
+
+        assert!(projection(&size_info(11., 7.)).is_some());
+
+        // Nothing has changed for terminals without any room besides their padding.
+        assert!(projection(&size_info(10., 6.)).is_some());
     }
 }

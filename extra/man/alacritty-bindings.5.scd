@@ -439,7 +439,11 @@ configuration. See *alacritty*(5) for full configuration format documentation.
 |  _"D"_
 :  _"Control|Shift"_
 :[
-:  _"CreateNewPane"_
+:  _"SplitRight"_
+|  _"E"_
+:  _"Control|Shift"_
+:[
+:  _"SplitDown"_
 |  _"}"_
 :  _"Control|Shift"_
 :[
@@ -621,7 +625,11 @@ configuration. See *alacritty*(5) for full configuration format documentation.
 |  _"D"_
 :  _"Command"_
 :[
-:  _"CreateNewPane"_
+:  _"SplitRight"_
+|  _"D"_
+:  _"Command|Shift"_
+:[
+:  _"SplitDown"_
 |  _"]"_
 :  _"Command"_
 :[

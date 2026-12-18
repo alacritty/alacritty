@@ -2,7 +2,11 @@
 
 use std::error::Error;
 #[cfg(not(windows))]
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::fs::File;
+#[cfg(not(windows))]
+use std::io;
+#[cfg(not(windows))]
+use std::os::unix::io::AsRawFd;
 #[cfg(not(windows))]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,7 +16,7 @@ use log::info;
 use winit::event_loop::EventLoopProxy;
 use winit::window::WindowId;
 
-use alacritty_terminal::event::{Event as TerminalEvent, OnResize};
+use alacritty_terminal::event::Event as TerminalEvent;
 use alacritty_terminal::event_loop::{EventLoop as PtyEventLoop, Msg, Notifier};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
@@ -22,8 +26,10 @@ use alacritty_terminal::tty::foreground_process_path;
 use alacritty_terminal::tty::{self, Options as PtyOptions};
 
 use crate::config::UiConfig;
-use crate::display::SizeInfo;
+use crate::display::{GridMetrics, PaneView, SizeInfo};
 use crate::event::{Event, EventProxy, InlineSearchState, SearchState};
+use crate::layout::{Rect, SplitDirection};
+use crate::message_bar::{Message, MessageBuffer};
 
 /// ID uniquely identifying a pane across all windows of the process.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -44,8 +50,11 @@ impl PaneId {
 /// terminal is unlocked.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum PaneOp {
-    /// Create a new pane and make it the active one.
+    /// Split the active pane along its longer side and make the new pane the active one.
     Create,
+
+    /// Split the active pane in a direction and make the new pane the active one.
+    Split(SplitDirection),
 
     /// Make the pane after the active one the active pane.
     FocusNext,
@@ -74,49 +83,50 @@ pub fn clipboard_access_allowed(
     terminal_focused && pane_is_focused(window_focused, is_active_pane)
 }
 
-/// Check if a terminal must be resized to match the size of the display.
-fn needs_resize<D: Dimensions>(terminal: &D, size_info: &SizeInfo) -> bool {
-    terminal.screen_lines() != size_info.screen_lines() || terminal.columns() != size_info.columns()
+/// Message shown by a pane.
+///
+/// The message bar of a window is hosted by its active pane, so no other pane has to make room
+/// for it.
+pub fn pane_message(message_buffer: &MessageBuffer, is_active_pane: bool) -> Option<&Message> {
+    message_buffer.message().filter(|_| is_active_pane)
 }
 
 /// Terminal with its PTY, which is displayed inside of a window.
 pub struct Pane {
-    /// ID stamped on all events emitted by the terminal.
-    id: PaneId,
-
     pub terminal: Arc<FairMutex<Term<EventProxy>>>,
+
+    /// State for displaying the terminal, which has the size of the terminal.
+    pub view: PaneView,
 
     /// Last title set by the terminal, or `None` while the default title is used.
     pub title: Option<String>,
 
-    /// Whether the process running inside the PTY has exited.
+    /// Process running inside the PTY.
     #[cfg(not(windows))]
-    pub child_exited: bool,
+    pub child: PaneChild,
 
     pub cursor_blink_timed_out: bool,
     pub inline_search_state: InlineSearchState,
     pub search_state: SearchState,
     pub notifier: Notifier,
-    #[cfg(not(windows))]
-    pub master_fd: RawFd,
-    #[cfg(not(windows))]
-    pub shell_pid: u32,
 }
 
 impl Pane {
     /// Create a new terminal and spawn the shell running inside of it.
     ///
-    /// All events emitted by the terminal are addressed to the ID allocated for the new pane.
+    /// The terminal has the supplied size and is displayed inside of `rect`. All events emitted
+    /// by the terminal are addressed to `id`, which must not be used by any other pane.
     pub fn new(
+        id: PaneId,
         config: &UiConfig,
         pty_config: &PtyOptions,
+        rect: Rect,
         size_info: &SizeInfo,
         window_id: WindowId,
         proxy: EventLoopProxy<Event>,
     ) -> Result<Self, Box<dyn Error>> {
         info!("PTY dimensions: {:?} x {:?}", size_info.screen_lines(), size_info.columns());
 
-        let id = PaneId::next();
         let event_proxy = EventProxy::new(proxy, window_id, id);
 
         // Create the terminal.
@@ -135,9 +145,7 @@ impl Pane {
         let pty = tty::new(pty_config, (*size_info).into(), window_id.into())?;
 
         #[cfg(not(windows))]
-        let master_fd = pty.file().as_raw_fd();
-        #[cfg(not(windows))]
-        let shell_pid = pty.child().id();
+        let child = PaneChild::new(pty.file(), pty.child().id())?;
 
         // Create the pseudoterminal I/O loop.
         //
@@ -166,67 +174,93 @@ impl Pane {
         }
 
         Ok(Self {
-            id,
             terminal,
+            view: PaneView::new(rect, *size_info, config),
             #[cfg(not(windows))]
-            master_fd,
-            #[cfg(not(windows))]
-            shell_pid,
+            child,
             notifier: Notifier(loop_tx),
             cursor_blink_timed_out: Default::default(),
             inline_search_state: Default::default(),
             search_state: Default::default(),
-            #[cfg(not(windows))]
-            child_exited: Default::default(),
             title: Default::default(),
         })
-    }
-
-    /// ID of this pane.
-    pub fn id(&self) -> PaneId {
-        self.id
     }
 
     /// Remember that the process running inside the PTY has exited.
     pub fn mark_exited(&mut self) {
         #[cfg(not(windows))]
-        {
-            self.child_exited = true;
-        }
+        self.child.mark_exited();
     }
 
-    /// Resize the terminal and its PTY, if their dimensions don't match already.
-    pub fn resize(&mut self, size_info: &SizeInfo) {
+    /// Update the pane after a change to its window, which moves it to `rect`.
+    ///
+    /// The message is the one shown by this pane, see [`pane_message`].
+    ///
+    /// This locks the terminal, so it must not be called while it is locked already.
+    ///
+    /// Returns `true` if the size of the pane has changed.
+    pub fn update_view(
+        &mut self,
+        rect: Rect,
+        metrics: &GridMetrics,
+        message: Option<&Message>,
+    ) -> bool {
         let mut terminal = self.terminal.lock();
-        if !needs_resize(&*terminal, size_info) {
-            return;
-        }
-
-        self.notifier.on_resize((*size_info).into());
-        terminal.resize(*size_info);
-    }
-
-    /// Working directory of the foreground process running inside the PTY.
-    #[cfg(not(windows))]
-    pub fn working_directory(&self) -> Option<PathBuf> {
-        foreground_working_directory(self.master_fd, self.shell_pid, self.child_exited)
+        self.view.update(
+            &mut terminal,
+            &mut self.notifier,
+            rect,
+            metrics,
+            message,
+            &mut self.search_state,
+        )
     }
 }
 
-/// Working directory of the foreground process of a PTY.
+/// Process running inside the PTY of a pane.
 #[cfg(not(windows))]
-pub fn foreground_working_directory(
-    master_fd: RawFd,
+pub struct PaneChild {
+    /// Master side of the PTY, for looking up its foreground process.
+    ///
+    /// This is a duplicate owned by the pane, see [`duplicate_master`]. It is `None` once the
+    /// process has exited.
+    master: Option<File>,
+
+    /// Process ID of the shell.
     shell_pid: u32,
-    child_exited: bool,
-) -> Option<PathBuf> {
-    // The PTY is closed once its child has exited, so its file descriptor might be in use for
-    // something else already.
-    if child_exited {
-        return None;
+}
+
+#[cfg(not(windows))]
+impl PaneChild {
+    /// Keep track of the process with the supplied ID, which was spawned inside of a PTY.
+    fn new(master: &File, shell_pid: u32) -> io::Result<Self> {
+        Ok(Self { master: Some(duplicate_master(master)?), shell_pid })
     }
 
-    foreground_process_path(master_fd, shell_pid).ok()
+    /// Remember that the process has exited.
+    ///
+    /// This releases the duplicate of the PTY's master, so it gets closed together with the PTY
+    /// itself instead of staying open for as long as the pane is kept around.
+    pub fn mark_exited(&mut self) {
+        self.master = None;
+    }
+
+    /// Working directory of the foreground process running inside the PTY.
+    pub fn working_directory(&self) -> Option<PathBuf> {
+        // There is no foreground process anymore once the child has exited.
+        let master = self.master.as_ref()?;
+        foreground_process_path(master.as_raw_fd(), self.shell_pid).ok()
+    }
+}
+
+/// Duplicate the master side of a PTY.
+///
+/// The PTY closes its own file descriptor as soon as its I/O thread is done, which isn't always
+/// reported. Since the duplicate is owned by the caller, its file descriptor can't be reused for
+/// anything else in the meantime, like the PTY of another pane.
+#[cfg(not(windows))]
+fn duplicate_master(master: &File) -> io::Result<File> {
+    master.try_clone()
 }
 
 impl Drop for Pane {
@@ -236,7 +270,7 @@ impl Drop for Pane {
     }
 }
 
-/// Result of removing a pane from [`Panes`].
+/// Result of closing a pane.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Removal<T> {
     /// The pane was removed.
@@ -258,37 +292,27 @@ impl<T> Removal<T> {
 
 /// Panes of a window.
 ///
-/// There always is at least one pane and exactly one of the panes is active.
+/// There always is at least one pane and exactly one of the panes is active. The panes have no
+/// order of their own, since they are arranged by the layout of their window.
 pub struct Panes<T> {
-    /// Panes in the order they were added.
     panes: Vec<(PaneId, T)>,
 
-    /// Index of the active pane.
-    active: usize,
-}
-
-impl Panes<Pane> {
-    /// Create the panes of a window from its initial pane, which becomes the active one.
-    pub fn from_pane(pane: Pane) -> Self {
-        Self::new(pane.id(), pane)
-    }
-
-    /// Add a pane without changing the active one.
-    pub fn add(&mut self, pane: Pane) -> PaneId {
-        let id = pane.id();
-        self.insert(id, pane);
-        id
-    }
+    /// ID of the active pane, which always exists.
+    active: PaneId,
 }
 
 impl<T> Panes<T> {
     /// Create the panes of a window from its initial pane, which becomes the active one.
-    fn new(id: PaneId, pane: T) -> Self {
-        Self { panes: vec![(id, pane)], active: 0 }
+    pub fn new(id: PaneId, pane: T) -> Self {
+        Self { panes: vec![(id, pane)], active: id }
     }
 
     /// Add a pane without changing the active one.
-    fn insert(&mut self, id: PaneId, pane: T) {
+    ///
+    /// The ID must not be used by any other pane.
+    pub fn insert(&mut self, id: PaneId, pane: T) {
+        debug_assert!(!self.contains(id));
+
         self.panes.push((id, pane));
     }
 
@@ -299,56 +323,34 @@ impl<T> Panes<T> {
 
     /// ID of the active pane.
     pub fn active_id(&self) -> PaneId {
-        self.panes[self.active].0
+        self.active
     }
 
     /// Check if the pane with this ID is the active one.
     pub fn is_active(&self, id: PaneId) -> bool {
-        self.active_id() == id
-    }
-
-    /// Pane after the active one, wrapping around to the first pane.
-    ///
-    /// Returns `None` if there is no other pane.
-    pub fn next_pane(&self) -> Option<PaneId> {
-        self.other_pane((self.active + 1) % self.panes.len())
-    }
-
-    /// Pane before the active one, wrapping around to the last pane.
-    ///
-    /// Returns `None` if there is no other pane.
-    pub fn previous_pane(&self) -> Option<PaneId> {
-        self.other_pane((self.active + self.panes.len() - 1) % self.panes.len())
-    }
-
-    /// Pane which becomes active when the active pane is removed.
-    ///
-    /// Returns `None` if there is no other pane.
-    pub fn successor(&self) -> Option<PaneId> {
-        self.other_pane(Self::successor_index(self.active))
+        self.active == id
     }
 
     /// Change the active pane.
     ///
     /// Returns `false` without changing anything if no pane with this ID exists.
     pub fn set_active(&mut self, id: PaneId) -> bool {
-        match self.position(id) {
-            Some(index) => {
-                self.active = index;
-                true
-            },
-            None => false,
+        let exists = self.contains(id);
+        if exists {
+            self.active = id;
         }
+
+        exists
     }
 
     /// Pane receiving the window's input.
     pub fn active(&self) -> &T {
-        &self.panes[self.active].1
+        self.get(self.active).expect("active pane exists")
     }
 
     /// Pane receiving the window's input.
     pub fn active_mut(&mut self) -> &mut T {
-        &mut self.panes[self.active].1
+        self.get_mut(self.active).expect("active pane exists")
     }
 
     /// Check if a pane with this ID exists.
@@ -366,58 +368,31 @@ impl<T> Panes<T> {
         self.panes.iter_mut().find(|(pane_id, _)| *pane_id == id).map(|(_, pane)| pane)
     }
 
-    /// Iterate over all panes in the order they were added.
+    /// Iterate over all panes in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (PaneId, &T)> {
         self.panes.iter().map(|(id, pane)| (*id, pane))
     }
 
-    /// Iterate over all panes in the order they were added.
+    /// Iterate over all panes in no particular order.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (PaneId, &mut T)> {
         self.panes.iter_mut().map(|(id, pane)| (*id, pane))
     }
 
-    /// Remove a pane.
+    /// Remove a pane which isn't the active one.
     ///
-    /// The last remaining pane is never removed. When the active pane is removed, the pane before
-    /// it becomes active, or the one after it if it was the first pane.
-    pub fn remove(&mut self, id: PaneId) -> Removal<T> {
-        let index = match self.position(id) {
-            Some(index) => index,
-            None => return Removal::Missing,
-        };
-
-        if self.panes.len() == 1 {
-            return Removal::LastPane;
+    /// The active pane is never removed, so there always is one. Another pane has to be made the
+    /// active one first, which is up to the layout of the window.
+    ///
+    /// Returns `None` without changing anything if the pane is active or doesn't exist.
+    pub fn remove(&mut self, id: PaneId) -> Option<T> {
+        if self.is_active(id) {
+            return None;
         }
 
-        // Move on to the successor of the active pane if it is the one getting removed.
-        if index == self.active {
-            self.active = Self::successor_index(self.active);
-        }
+        let index = self.panes.iter().position(|(pane_id, _)| *pane_id == id)?;
+        let (_, pane) = self.panes.swap_remove(index);
 
-        let (_, pane) = self.panes.remove(index);
-
-        // Follow the active pane to its new index.
-        if index < self.active {
-            self.active -= 1;
-        }
-
-        Removal::Removed(pane)
-    }
-
-    /// Index of the pane which becomes active when the active pane at `index` is removed.
-    fn successor_index(index: usize) -> usize {
-        if index == 0 { 1 } else { index - 1 }
-    }
-
-    /// ID of the pane at `index`, unless it is the active pane or doesn't exist.
-    fn other_pane(&self, index: usize) -> Option<PaneId> {
-        self.panes.get(index).filter(|_| index != self.active).map(|(id, _)| *id)
-    }
-
-    /// Index of the pane with this ID.
-    fn position(&self, id: PaneId) -> Option<usize> {
-        self.panes.iter().position(|(pane_id, _)| *pane_id == id)
+        Some(pane)
     }
 }
 
@@ -439,8 +414,11 @@ mod tests {
         (panes, ids)
     }
 
+    /// Names of all panes, sorted since the panes have no order.
     fn names(panes: &Panes<&'static str>) -> Vec<&'static str> {
-        panes.iter().map(|(_, name)| *name).collect()
+        let mut names: Vec<_> = panes.iter().map(|(_, name)| *name).collect();
+        names.sort_unstable();
+        names
     }
 
     #[test]
@@ -470,15 +448,15 @@ mod tests {
     }
 
     #[test]
-    fn insert_keeps_active_pane_and_order() {
+    fn insert_keeps_active_pane() {
         let (panes, ids) = three_panes();
 
         assert_eq!(panes.active_id(), ids[0]);
         assert_eq!(*panes.active(), "a");
         assert_eq!(names(&panes), ["a", "b", "c"]);
 
-        let listed_ids: Vec<_> = panes.iter().map(|(id, _)| id).collect();
-        assert_eq!(listed_ids, ids);
+        let listed_ids: HashSet<_> = panes.iter().map(|(id, _)| id).collect();
+        assert_eq!(listed_ids, HashSet::from(ids));
     }
 
     #[test]
@@ -495,7 +473,7 @@ mod tests {
 
         assert_eq!(panes.get_mut(unknown), None);
         *panes.get_mut(ids[1]).unwrap() = "changed";
-        assert_eq!(names(&panes), ["a", "changed", "c"]);
+        assert_eq!(names(&panes), ["a", "c", "changed"]);
     }
 
     #[test]
@@ -507,6 +485,7 @@ mod tests {
         assert_eq!(*panes.active(), "c");
 
         *panes.active_mut() = "changed";
+        assert_eq!(panes.get(ids[2]), Some(&"changed"));
         assert_eq!(names(&panes), ["a", "b", "changed"]);
     }
 
@@ -523,95 +502,70 @@ mod tests {
     fn remove_unknown_pane_changes_nothing() {
         let (mut panes, ids) = three_panes();
 
-        assert_eq!(panes.remove(PaneId::next()), Removal::Missing);
+        assert_eq!(panes.remove(PaneId::next()), None);
         assert_eq!(names(&panes), ["a", "b", "c"]);
         assert_eq!(panes.active_id(), ids[0]);
     }
 
     #[test]
-    fn remove_keeps_last_pane() {
+    fn remove_never_removes_active_pane() {
+        // Without an active pane, nothing would receive the input of the window.
+        for active in 0..3 {
+            let (mut panes, ids) = three_panes();
+            panes.set_active(ids[active]);
+
+            assert_eq!(panes.remove(ids[active]), None);
+
+            assert_eq!(panes.active_id(), ids[active]);
+            assert_eq!(*panes.active(), ["a", "b", "c"][active]);
+            assert_eq!(names(&panes), ["a", "b", "c"]);
+        }
+
+        // The last pane is always the active one.
         let id = PaneId::next();
         let mut panes = Panes::new(id, "a");
-
-        assert_eq!(panes.remove(id), Removal::LastPane);
-        assert_eq!(names(&panes), ["a"]);
-        assert_eq!(panes.active_id(), id);
+        assert_eq!(panes.remove(id), None);
         assert_eq!(*panes.active(), "a");
-    }
-
-    #[test]
-    fn remove_unknown_pane_keeps_last_pane() {
-        let id = PaneId::next();
-        let mut panes = Panes::new(id, "a");
-
-        assert_eq!(panes.remove(PaneId::next()), Removal::Missing);
-        assert_eq!(names(&panes), ["a"]);
-        assert_eq!(panes.active_id(), id);
     }
 
     #[test]
     fn remove_makes_pane_unreachable() {
         let (mut panes, ids) = three_panes();
 
-        assert_eq!(panes.remove(ids[1]), Removal::Removed("b"));
+        assert_eq!(panes.remove(ids[1]), Some("b"));
         assert_eq!(names(&panes), ["a", "c"]);
         assert!(!panes.contains(ids[1]));
         assert_eq!(panes.get(ids[1]), None);
-        assert_eq!(panes.remove(ids[1]), Removal::Missing);
+        assert_eq!(panes.remove(ids[1]), None);
     }
 
     #[test]
     fn remove_inactive_pane_keeps_active_pane() {
-        // Pane after the active one.
-        let (mut panes, ids) = three_panes();
-        panes.set_active(ids[1]);
-        assert_eq!(panes.remove(ids[2]), Removal::Removed("c"));
-        assert_eq!(panes.active_id(), ids[1]);
-        assert_eq!(*panes.active(), "b");
+        for (active, removed) in [(1, 2), (1, 0), (0, 1), (2, 0), (0, 2), (2, 1)] {
+            let (mut panes, ids) = three_panes();
+            panes.set_active(ids[active]);
 
-        // Pane before the active one.
-        let (mut panes, ids) = three_panes();
-        panes.set_active(ids[1]);
-        assert_eq!(panes.remove(ids[0]), Removal::Removed("a"));
-        assert_eq!(panes.active_id(), ids[1]);
-        assert_eq!(*panes.active(), "b");
+            assert_eq!(panes.remove(ids[removed]), Some(["a", "b", "c"][removed]));
+
+            assert_eq!(panes.active_id(), ids[active]);
+            assert_eq!(*panes.active(), ["a", "b", "c"][active]);
+            assert_eq!(panes.len(), 2);
+
+            // The remaining panes are still found by their own IDs.
+            for kept in (0..3).filter(|kept| *kept != removed) {
+                assert_eq!(panes.get(ids[kept]), Some(&["a", "b", "c"][kept]));
+            }
+        }
     }
 
     #[test]
-    fn remove_active_pane_activates_previous_pane() {
+    fn remove_down_to_active_pane() {
         let (mut panes, ids) = three_panes();
         panes.set_active(ids[2]);
 
-        assert_eq!(panes.remove(ids[2]), Removal::Removed("c"));
-        assert_eq!(panes.active_id(), ids[1]);
-        assert_eq!(*panes.active(), "b");
-    }
-
-    #[test]
-    fn remove_middle_active_pane_activates_previous_pane() {
-        let (mut panes, ids) = three_panes();
-        panes.set_active(ids[1]);
-
-        assert_eq!(panes.remove(ids[1]), Removal::Removed("b"));
-        assert_eq!(panes.active_id(), ids[0]);
-    }
-
-    #[test]
-    fn remove_first_active_pane_activates_next_pane() {
-        let (mut panes, ids) = three_panes();
-
-        assert_eq!(panes.remove(ids[0]), Removal::Removed("a"));
-        assert_eq!(panes.active_id(), ids[1]);
-        assert_eq!(*panes.active(), "b");
-    }
-
-    #[test]
-    fn remove_down_to_last_pane() {
-        let (mut panes, ids) = three_panes();
-
-        assert_eq!(panes.remove(ids[0]), Removal::Removed("a"));
-        assert_eq!(panes.remove(ids[1]), Removal::Removed("b"));
-        assert_eq!(panes.remove(ids[2]), Removal::LastPane);
+        assert_eq!(panes.remove(ids[0]), Some("a"));
+        assert_eq!(panes.remove(ids[1]), Some("b"));
+        assert_eq!(panes.remove(ids[2]), None);
         assert_eq!(panes.active_id(), ids[2]);
         assert_eq!(names(&panes), ["c"]);
     }
@@ -626,16 +580,16 @@ mod tests {
     }
 
     #[test]
-    fn iter_mut_visits_panes_in_order() {
+    fn iter_mut_visits_every_pane_once() {
         let (mut panes, ids) = three_panes();
 
-        let mut visited = Vec::new();
+        let mut visited = HashSet::new();
         for (id, name) in panes.iter_mut() {
-            visited.push(id);
+            assert!(visited.insert(id));
             *name = "changed";
         }
 
-        assert_eq!(visited, ids);
+        assert_eq!(visited, HashSet::from(ids));
         assert_eq!(names(&panes), ["changed", "changed", "changed"]);
     }
 
@@ -651,131 +605,96 @@ mod tests {
     }
 
     #[test]
-    fn next_cycles_through_panes_in_order() {
-        let (mut panes, ids) = three_panes();
-
-        // Start at the first pane and wrap around after the last one.
-        for expected in [ids[1], ids[2], ids[0], ids[1]] {
-            let next = panes.next_pane().unwrap();
-            assert_eq!(next, expected);
-            panes.set_active(next);
-        }
-    }
-
-    #[test]
-    fn previous_cycles_through_panes_in_reverse_order() {
-        let (mut panes, ids) = three_panes();
-
-        // Start at the first pane, which wraps around to the last one.
-        for expected in [ids[2], ids[1], ids[0], ids[2]] {
-            let previous = panes.previous_pane().unwrap();
-            assert_eq!(previous, expected);
-            panes.set_active(previous);
-        }
-    }
-
-    #[test]
-    fn next_and_previous_do_not_change_active_pane() {
-        let (panes, ids) = three_panes();
-
-        panes.next_pane();
-        panes.previous_pane();
-
-        assert_eq!(panes.active_id(), ids[0]);
-    }
-
-    #[test]
-    fn single_pane_has_no_next_or_previous() {
-        let panes = Panes::new(PaneId::next(), "a");
-
-        assert_eq!(panes.next_pane(), None);
-        assert_eq!(panes.previous_pane(), None);
-    }
-
-    #[test]
-    fn two_panes_toggle_in_both_directions() {
-        let ids = [PaneId::next(), PaneId::next()];
-        let mut panes = Panes::new(ids[0], "a");
-        panes.insert(ids[1], "b");
-
-        assert_eq!(panes.next_pane(), Some(ids[1]));
-        assert_eq!(panes.previous_pane(), Some(ids[1]));
-
-        panes.set_active(ids[1]);
-        assert_eq!(panes.next_pane(), Some(ids[0]));
-        assert_eq!(panes.previous_pane(), Some(ids[0]));
-    }
-
-    #[test]
-    fn successor_is_pane_activated_by_removal() {
-        for active in 0..3 {
-            let (mut panes, ids) = three_panes();
-            panes.set_active(ids[active]);
-
-            let successor = panes.successor().unwrap();
-            assert_ne!(successor, ids[active]);
-
-            assert_eq!(panes.remove(ids[active]), Removal::Removed(["a", "b", "c"][active]));
-            assert_eq!(panes.active_id(), successor);
-        }
-    }
-
-    #[test]
-    fn single_pane_has_no_successor() {
-        let panes = Panes::new(PaneId::next(), "a");
-
-        assert_eq!(panes.successor(), None);
-    }
-
-    #[test]
-    fn remove_inactive_pane_after_activating_successor() {
-        // This is how the active pane is closed, to switch panes before the old one is gone.
-        for active in 0..3 {
-            let (mut panes, ids) = three_panes();
-            panes.set_active(ids[active]);
-
-            let successor = panes.successor().unwrap();
-            panes.set_active(successor);
-
-            assert!(matches!(panes.remove(ids[active]), Removal::Removed(_)));
-            assert_eq!(panes.active_id(), successor);
-            assert_eq!(panes.len(), 2);
-        }
-    }
-
-    #[test]
     fn only_removal_of_last_pane_closes_window() {
-        let (mut panes, ids) = three_panes();
+        assert!(Removal::<()>::LastPane.closes_window());
 
         // Stale IDs never close the window, no matter how many panes are left.
-        assert!(!panes.remove(PaneId::next()).closes_window());
-
-        assert!(!panes.remove(ids[0]).closes_window());
-        assert!(!panes.remove(ids[1]).closes_window());
-
-        assert!(!panes.remove(ids[0]).closes_window());
-        assert!(!panes.remove(PaneId::next()).closes_window());
-        assert_eq!(panes.len(), 1);
-
-        assert!(panes.remove(ids[2]).closes_window());
+        assert!(!Removal::<()>::Missing.closes_window());
+        assert!(!Removal::Removed(()).closes_window());
     }
 
     #[test]
-    fn resize_is_only_needed_for_different_dimensions() {
-        let size_info = |width, height| SizeInfo::new(width, height, 10., 20., 0., 0., false);
-        let size = size_info(800., 480.);
+    fn message_is_only_shown_by_active_pane() {
+        use crate::message_bar::MessageType;
 
-        // Checking the size for every frame must never resize the PTY.
-        assert!(!needs_resize(&size, &size));
-        assert!(!needs_resize(&size_info(800., 480.), &size));
+        let mut message_buffer = MessageBuffer::default();
+        assert_eq!(pane_message(&message_buffer, true), None);
 
-        // The same number of cells doesn't require a resize.
-        assert!(!needs_resize(&size_info(805., 485.), &size));
+        let message = Message::new("message".into(), MessageType::Warning);
+        message_buffer.push(message.clone());
 
-        assert!(needs_resize(&size_info(800., 460.), &size));
-        assert!(needs_resize(&size_info(790., 480.), &size));
-        assert!(needs_resize(&size_info(400., 240.), &size));
-        assert!(needs_resize(&size_info(810., 500.), &size));
+        assert_eq!(pane_message(&message_buffer, true), Some(&message));
+
+        // No other pane makes room for the message bar.
+        assert_eq!(pane_message(&message_buffer, false), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn duplicated_master_outlives_pty_file_descriptor() {
+        use std::os::unix::fs::MetadataExt;
+
+        let pty_master = tempfile::tempfile().unwrap();
+        let pty_fd = pty_master.as_raw_fd();
+        let inode = pty_master.metadata().unwrap().ino();
+
+        let master = duplicate_master(&pty_master).unwrap();
+        assert_ne!(master.as_raw_fd(), pty_fd);
+
+        // The PTY closes its file descriptor once its I/O thread is done.
+        drop(pty_master);
+
+        // Files opened afterwards, like the PTY of another pane, never get the same number.
+        let files: Vec<_> = (0..16).map(|_| tempfile::tempfile().unwrap()).collect();
+        for file in &files {
+            assert_ne!(file.as_raw_fd(), master.as_raw_fd());
+        }
+
+        assert_eq!(master.metadata().unwrap().ino(), inode);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn working_directory_lookup_requires_running_child() {
+        let master = tempfile::tempfile().unwrap();
+        let mut child = PaneChild::new(&master, std::process::id()).unwrap();
+
+        // Without controlling process the lookup falls back to the supplied process.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(child.working_directory().is_some());
+
+        child.mark_exited();
+
+        assert_eq!(child.working_directory(), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn exited_child_releases_pty() {
+        use std::io::{ErrorKind, Read};
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        // The other end of the socket observes the master like the processes inside the PTY do.
+        let (master, mut slave) = UnixStream::pair().unwrap();
+        slave.set_nonblocking(true).unwrap();
+        let pty_master = File::from(OwnedFd::from(master));
+
+        let mut child = PaneChild::new(&pty_master, std::process::id()).unwrap();
+
+        // The PTY closes its file descriptor once its I/O thread is done.
+        drop(pty_master);
+
+        // The duplicate keeps the PTY open while the process is running.
+        let mut buf = [0; 1];
+        assert_eq!(slave.read(&mut buf).unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        child.mark_exited();
+
+        // Processes which are still attached to the PTY must be hung up right away.
+        assert_eq!(slave.read(&mut buf).unwrap(), 0);
+        assert!(child.master.is_none());
+        assert_eq!(child.working_directory(), None);
     }
 
     #[test]
