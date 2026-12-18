@@ -25,7 +25,6 @@ use alacritty_terminal::index::Direction;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Term, TermMode};
 
-use crate::batch;
 use crate::cli::{ParsedOptions, WindowOptions};
 use crate::clipboard::Clipboard;
 use crate::config::UiConfig;
@@ -40,7 +39,7 @@ use crate::message_bar::{Message, MessageBuffer};
 use crate::pane::{Pane, PaneId, PaneOp, Panes, pane_is_focused, pane_message};
 use crate::pane_host::{self, HandleEvent, PaneHost};
 use crate::scheduler::{Scheduler, TimerId, Topic};
-use crate::{input, renderer};
+use crate::{batch, input, renderer};
 
 /// Input processor for the terminal of a pane.
 type PaneProcessor<'a> = input::Processor<EventProxy, ActionContext<'a, Notifier, EventProxy>>;

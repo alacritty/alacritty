@@ -490,10 +490,11 @@ mod tests {
         let other = PaneId::next();
         let mut handler = IdleHandler { pane_id: PaneId::next(), batches: 0, interrupt: false };
 
-        handle_batches(
-            &mut handler,
-            vec![window_event("w1"), pane_event(other, "o1"), window_event("w2")],
-        );
+        handle_batches(&mut handler, vec![
+            window_event("w1"),
+            pane_event(other, "o1"),
+            window_event("w2"),
+        ]);
 
         // One batch for every dropped event, followed by the last batch.
         assert_eq!(handler.batches, 4);

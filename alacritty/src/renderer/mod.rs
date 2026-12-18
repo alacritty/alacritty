@@ -518,30 +518,30 @@ mod tests {
     #[test]
     fn offset_is_measured_from_bottom_of_window() {
         // Panes at the top of a window with 800 by 600 pixels.
-        assert_eq!(
-            RenderOffset::new(Rect::new(0, 0, 400, 300), 600),
-            RenderOffset { x: 0, y: 300 }
-        );
-        assert_eq!(
-            RenderOffset::new(Rect::new(400, 0, 400, 300), 600),
-            RenderOffset { x: 400, y: 300 }
-        );
+        assert_eq!(RenderOffset::new(Rect::new(0, 0, 400, 300), 600), RenderOffset {
+            x: 0,
+            y: 300
+        });
+        assert_eq!(RenderOffset::new(Rect::new(400, 0, 400, 300), 600), RenderOffset {
+            x: 400,
+            y: 300
+        });
 
         // Panes at the bottom of the window.
-        assert_eq!(
-            RenderOffset::new(Rect::new(0, 300, 400, 300), 600),
-            RenderOffset { x: 0, y: 0 }
-        );
-        assert_eq!(
-            RenderOffset::new(Rect::new(400, 300, 400, 300), 600),
-            RenderOffset { x: 400, y: 0 }
-        );
+        assert_eq!(RenderOffset::new(Rect::new(0, 300, 400, 300), 600), RenderOffset {
+            x: 0,
+            y: 0
+        });
+        assert_eq!(RenderOffset::new(Rect::new(400, 300, 400, 300), 600), RenderOffset {
+            x: 400,
+            y: 0
+        });
 
         // Pane with a frame around it.
-        assert_eq!(
-            RenderOffset::new(Rect::new(2, 202, 396, 96), 600),
-            RenderOffset { x: 2, y: 302 }
-        );
+        assert_eq!(RenderOffset::new(Rect::new(2, 202, 396, 96), 600), RenderOffset {
+            x: 2,
+            y: 302
+        });
     }
 
     #[test]

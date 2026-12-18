@@ -2092,11 +2092,10 @@ pub struct Mouse {
     /// The release of the user isn't meant for any pane, whichever pane is the active one when
     /// it arrives, in each of these cases:
     ///
-    ///  - The release of the held button was handled before the user has released it, since
-    ///    its pane has stopped receiving the input of the mouse or its cells were moved.
+    ///  - The release of the held button was handled before the user has released it, since its
+    ///    pane has stopped receiving the input of the mouse or its cells were moved.
     ///  - The press of the button was ignored, since it wasn't above the active pane.
-    ///  - The press has made another pane the active one, which has not handled the press
-    ///    itself.
+    ///  - The press has made another pane the active one, which has not handled the press itself.
     ///
     /// Every press of the button starts over.
     pub left_release_ignored: bool,
@@ -2745,11 +2744,10 @@ mod tests {
         assert_eq!(route(Event::new(message, None)), Route::Active);
         assert_eq!(route(Event::new(EventType::Frame, window_id())), Route::Active);
 
-        let events = [
-            WindowEvent::Focused(true),
-            WindowEvent::CloseRequested,
-            WindowEvent::CursorLeft { device_id: DeviceId::dummy() },
-        ];
+        let events =
+            [WindowEvent::Focused(true), WindowEvent::CloseRequested, WindowEvent::CursorLeft {
+                device_id: DeviceId::dummy(),
+            }];
         for event in events {
             let event = WinitEvent::<Event>::WindowEvent { window_id: window_id(), event };
             assert_eq!(event.route(), Route::Active);

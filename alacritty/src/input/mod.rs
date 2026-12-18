@@ -2804,8 +2804,11 @@ mod tests {
             });
 
         // This is the behavior of a window without panes, which must not change.
-        let expected = "\x1b[<0;1;1M\x1b[<0;1;1m\x1b[<0;1;1m\x1b[<1;1;1M\x1b[<1;1;1m\x1b[<1;1;1m\
-                        \x1b[<2;1;1M\x1b[<2;1;1m\x1b[<2;1;1m";
+        let expected = concat!(
+            "\x1b[<0;1;1M\x1b[<0;1;1m\x1b[<0;1;1m",
+            "\x1b[<1;1;1M\x1b[<1;1;1m\x1b[<1;1;1m",
+            "\x1b[<2;1;1M\x1b[<2;1;1m\x1b[<2;1;1m",
+        );
         assert_eq!(pty_writes, expected);
         assert_eq!(ignored_releases(&mouse), [false; 3]);
     }
@@ -4026,8 +4029,7 @@ mod tests {
         assert_eq!(pty_writes, "\x1b[<64;6;6M\x1b[<64;6;6M");
 
         // The wheel always scrolls the terminal of a window without splits.
-        let (_, _, pty_writes) =
-            pointer_input(false, REPORT_MOUSE, Mouse::default(), |processor| scroll(processor));
+        let (_, _, pty_writes) = pointer_input(false, REPORT_MOUSE, Mouse::default(), scroll);
         assert_eq!(pty_writes, "\x1b[<64;1;1M\x1b[<64;1;1M");
     }
 
@@ -4039,21 +4041,18 @@ mod tests {
         };
 
         // The window was opened below a pointer which hasn't moved since.
-        let (mouse, _, pty_writes) =
-            pointer_input(true, REPORT_MOUSE, Mouse::default(), |processor| scroll(processor));
+        let (mouse, _, pty_writes) = pointer_input(true, REPORT_MOUSE, Mouse::default(), scroll);
         assert_eq!(pty_writes, "\x1b[<64;1;1M");
         assert_eq!(mouse.pointer, None);
 
         // The pointer has left the window.
         let mouse = Mouse { x: 457, y: 423, pointer: None, ..Mouse::default() };
-        let (_, _, pty_writes) =
-            pointer_input(true, REPORT_MOUSE, mouse, |processor| scroll(processor));
+        let (_, _, pty_writes) = pointer_input(true, REPORT_MOUSE, mouse, scroll);
         assert_eq!(pty_writes, "\x1b[<64;6;6M");
 
         // A pointer which is known to be above another pane doesn't scroll this one.
         let mouse = Mouse { x: 457, y: 423, pointer: Some((100, 100)), ..Mouse::default() };
-        let (_, _, pty_writes) =
-            pointer_input(true, REPORT_MOUSE, mouse, |processor| scroll(processor));
+        let (_, _, pty_writes) = pointer_input(true, REPORT_MOUSE, mouse, scroll);
         assert_eq!(pty_writes, "");
     }
 
