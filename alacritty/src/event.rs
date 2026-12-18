@@ -54,7 +54,7 @@ use crate::display::hint::HintMatch;
 use crate::display::window::{ImeInhibitor, Window};
 use crate::display::{Display, PaneView, Preedit, SizeInfo};
 use crate::input::{self, ActionContext as _, FONT_SIZE_STEP};
-use crate::layout::{Layout, Rect};
+use crate::layout::{Layout, PaneHit, Rect};
 use crate::logging::{LOG_TARGET_CONFIG, LOG_TARGET_WINIT};
 #[cfg(target_os = "macos")]
 use crate::macos;
@@ -783,6 +783,19 @@ impl Default for SearchState {
     }
 }
 
+/// Cell the vi mode cursor returns to once its search is stopped.
+///
+/// This is the origin of the search, which doesn't have to be a cell of the grid: It is a line
+/// above the grid for a search which was started in its topmost line, and the terminal might
+/// have lost lines or columns since. The line and the column are moved into the grid
+/// independently, so neither of them is changed without being out of bounds itself.
+fn search_origin_in_grid<D: Dimensions>(dimensions: &D, origin: Point) -> Point {
+    let line = origin.line.grid_clamp(dimensions, Boundary::Grid);
+    let column = min(origin.column, dimensions.last_column());
+
+    Point::new(line, column)
+}
+
 /// Vi inline search state.
 pub struct InlineSearchState {
     /// Whether inline search is currently waiting for search character input.
@@ -1024,6 +1037,11 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     #[inline]
     fn is_split(&self) -> bool {
         self.layout.is_split()
+    }
+
+    #[inline]
+    fn pane_hit(&self, x: u32, y: u32) -> Option<PaneHit> {
+        self.layout.hit_test(self.display.pane_area(), self.display.pane_frame(), x, y)
     }
 
     #[inline]
@@ -1760,7 +1778,12 @@ impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
         }
 
         // Reset display offset and cursor position.
-        self.terminal.vi_mode_cursor.point = self.search_state.origin;
+        //
+        // The origin doesn't have to be a cell of the grid anymore. Scrolling the display
+        // moves the line of the cursor into the viewport, but nothing bounds its column for a
+        // terminal which has lost columns since the search was started.
+        let origin = search_origin_in_grid(self.terminal, self.search_state.origin);
+        self.terminal.vi_mode_cursor.point = origin;
         self.terminal.scroll_display(Scroll::Delta(self.search_state.display_offset_delta));
         self.search_state.display_offset_delta = 0;
 
@@ -2049,11 +2072,32 @@ pub struct Mouse {
     pub hint_highlight_dirty: bool,
     pub inside_text_area: bool,
 
+    /// Whether mouse hints are only launched once the pointer has moved.
+    ///
+    /// The area below the pointer belongs to a different pane after the exit of a shell, without
+    /// the user having asked for it. A click which was aimed at the old pane must not launch
+    /// the hint of the new one.
+    pub block_hint_launcher_until_motion: bool,
+
+    /// Time since which mouse hints are held back for a moment.
+    ///
+    /// This is the last time something else was put below the pointer without the user having
+    /// aimed at it, which is the exit of a shell or a click making another pane the active
+    /// one. The user needs a moment to see what is below the pointer since then, so no hint is
+    /// launched by a press which follows it as fast as the second press of a double click.
+    pub hint_launcher_held_back_since: Option<Instant>,
+
     /// Whether the next release of the left button is ignored.
     ///
-    /// The release of a held button is handled before the user has released it, once its pane
-    /// stops receiving the input of the mouse or its cells are moved. The release of the user
-    /// must not be handled a second time, whichever pane is the active one when it arrives.
+    /// The release of the user isn't meant for any pane, whichever pane is the active one when
+    /// it arrives, in each of these cases:
+    ///
+    ///  - The release of the held button was handled before the user has released it, since
+    ///    its pane has stopped receiving the input of the mouse or its cells were moved.
+    ///  - The press of the button was ignored, since it wasn't above the active pane.
+    ///  - The press has made another pane the active one, which has not handled the press
+    ///    itself.
+    ///
     /// Every press of the button starts over.
     pub left_release_ignored: bool,
 
@@ -2062,6 +2106,24 @@ pub struct Mouse {
 
     /// Whether the next release of the right button is ignored.
     pub right_release_ignored: bool,
+
+    /// Whether the held left button was pressed for making its pane the active one.
+    ///
+    /// The user had no way of telling what is below the pointer in a pane which isn't the
+    /// active one, so the release of this press never launches a hint.
+    pub left_press_focused_pane: bool,
+
+    /// Whether the press of the held left button was reported to the application.
+    ///
+    /// Only the release of a press which was reported is reported once the button is released
+    /// without the user having released it.
+    pub left_press_reported: bool,
+
+    /// Whether the press of the held middle button was reported to the application.
+    pub middle_press_reported: bool,
+
+    /// Whether the press of the held right button was reported to the application.
+    pub right_press_reported: bool,
 
     /// Horizontal position in the pixels of the window.
     ///
@@ -2092,9 +2154,15 @@ impl Default for Mouse {
             hint_highlight_dirty: Default::default(),
             block_hint_launcher: Default::default(),
             inside_text_area: Default::default(),
+            block_hint_launcher_until_motion: Default::default(),
+            hint_launcher_held_back_since: Default::default(),
             left_release_ignored: Default::default(),
             middle_release_ignored: Default::default(),
             right_release_ignored: Default::default(),
+            left_press_focused_pane: Default::default(),
+            left_press_reported: Default::default(),
+            middle_press_reported: Default::default(),
+            right_press_reported: Default::default(),
             accumulated_scroll: Default::default(),
             pointer: Default::default(),
             x: Default::default(),
@@ -2114,6 +2182,11 @@ impl Mouse {
         self.right_button_state = ElementState::Released;
         self.click_state = ClickState::None;
 
+        // No button is held for the application anymore.
+        self.left_press_reported = false;
+        self.middle_press_reported = false;
+        self.right_press_reported = false;
+
         // A button which is still held by the user was pressed for other cells, so its release
         // must never launch the hint which is below the mouse by then.
         self.block_hint_launcher = true;
@@ -2123,9 +2196,29 @@ impl Mouse {
         self.hint_highlight_dirty = true;
     }
 
-    /// Ignore the next release of a button, since its release was handled already.
+    /// Hold back mouse hints for a moment, since the user hasn't aimed at what is below the
+    /// pointer now.
     ///
-    /// Only the left, middle and right button are tracked.
+    /// With `until_motion` set, no hint is launched before the pointer has moved either.
+    pub fn hold_back_hint_launcher(&mut self, until_motion: bool) {
+        self.hint_launcher_held_back_since = Some(Instant::now());
+        self.block_hint_launcher_until_motion |= until_motion;
+    }
+
+    /// Check if mouse hints were still held back at the time of the last click.
+    ///
+    /// They are held back for presses which are less than `threshold` after the change the
+    /// user hasn't aimed at, so a change which is long ago doesn't matter anymore.
+    pub fn hint_launcher_held_back(&self, threshold: Duration) -> bool {
+        self.hint_launcher_held_back_since.is_some_and(|since| {
+            self.last_click_timestamp.saturating_duration_since(since) < threshold
+        })
+    }
+
+    /// Ignore the next release of a button, since it isn't meant for any pane.
+    ///
+    /// Either its release was handled already, or its press wasn't handled by any pane. Only
+    /// the left, middle and right button are tracked.
     pub fn ignore_next_release(&mut self, button: MouseButton) {
         if let Some(release_ignored) = self.release_ignored_mut(button) {
             *release_ignored = true;
@@ -2149,6 +2242,46 @@ impl Mouse {
             MouseButton::Right => Some(&mut self.right_release_ignored),
             _ => None,
         }
+    }
+
+    /// Remember if the press of a button was reported to the application.
+    ///
+    /// Only the left, middle and right button are tracked.
+    pub fn set_press_reported(&mut self, button: MouseButton, reported: bool) {
+        if let Some(press_reported) = self.press_reported_mut(button) {
+            *press_reported = reported;
+        }
+    }
+
+    /// Check if the press of a button was reported to the application, forgetting about it.
+    pub fn take_press_reported(&mut self, button: MouseButton) -> bool {
+        self.press_reported_mut(button).is_some_and(mem::take)
+    }
+
+    /// Whether the press of a button was reported, for the buttons with a tracked state.
+    fn press_reported_mut(&mut self, button: MouseButton) -> Option<&mut bool> {
+        match button {
+            MouseButton::Left => Some(&mut self.left_press_reported),
+            MouseButton::Middle => Some(&mut self.middle_press_reported),
+            MouseButton::Right => Some(&mut self.right_press_reported),
+            _ => None,
+        }
+    }
+
+    /// Forget that a button is held, without handling its release.
+    pub fn forget_press(&mut self, button: MouseButton) {
+        match button {
+            MouseButton::Left => {
+                self.left_button_state = ElementState::Released;
+                self.left_press_focused_pane = false;
+            },
+            MouseButton::Middle => self.middle_button_state = ElementState::Released,
+            MouseButton::Right => self.right_button_state = ElementState::Released,
+            // The state of all other buttons isn't tracked.
+            _ => return,
+        }
+
+        self.set_press_reported(button, false);
     }
 
     /// Position of the mouse in the pixels of a pane.
@@ -2492,6 +2625,68 @@ mod tests {
 
     use crate::message_bar::MessageType;
 
+    /// Grid of 80 columns and 24 lines, with lines above it in its history.
+    struct TestGrid {
+        history: usize,
+    }
+
+    impl Dimensions for TestGrid {
+        fn total_lines(&self) -> usize {
+            self.screen_lines() + self.history
+        }
+
+        fn screen_lines(&self) -> usize {
+            24
+        }
+
+        fn columns(&self) -> usize {
+            80
+        }
+    }
+
+    #[test]
+    fn search_origin_inside_of_grid_is_unchanged() {
+        let grid = TestGrid { history: 100 };
+
+        let lines = [Line(-100), Line(-1), Line(0), Line(23)];
+        for line in lines {
+            for column in [Column(0), Column(17), Column(79)] {
+                let origin = Point::new(line, column);
+                assert_eq!(search_origin_in_grid(&grid, origin), origin);
+            }
+        }
+    }
+
+    #[test]
+    fn search_origin_outside_of_grid_keeps_what_is_inside_of_it() {
+        let grid = TestGrid { history: 100 };
+
+        // The search was started in the topmost line, with the origin being the line above it.
+        let origin = search_origin_in_grid(&grid, Point::new(Line(-101), Column(17)));
+        assert_eq!(origin, Point::new(Line(-100), Column(17)));
+
+        // The terminal has lost lines since the search was started.
+        let origin = search_origin_in_grid(&grid, Point::new(Line(30), Column(17)));
+        assert_eq!(origin, Point::new(Line(23), Column(17)));
+
+        // The terminal has lost columns since the search was started.
+        for line in [Line(-100), Line(5), Line(23)] {
+            let origin = search_origin_in_grid(&grid, Point::new(line, Column(120)));
+            assert_eq!(origin, Point::new(line, Column(79)));
+        }
+
+        // Both are out of bounds.
+        let origin = search_origin_in_grid(&grid, Point::new(Line(-101), Column(80)));
+        assert_eq!(origin, Point::new(Line(-100), Column(79)));
+        let origin = search_origin_in_grid(&grid, Point::new(Line(24), Column(80)));
+        assert_eq!(origin, Point::new(Line(23), Column(79)));
+
+        // The alternate screen has no history.
+        let grid = TestGrid { history: 0 };
+        let origin = search_origin_in_grid(&grid, Point::new(Line(-1), Column(17)));
+        assert_eq!(origin, Point::new(Line(0), Column(17)));
+    }
+
     fn window_id() -> WindowId {
         WindowId::from(1)
     }
@@ -2675,8 +2870,14 @@ mod tests {
             right_button_state: ElementState::Pressed,
             click_state: ClickState::DoubleClick,
             inside_text_area: true,
+            block_hint_launcher_until_motion: true,
+            hint_launcher_held_back_since: Some(Instant::now()),
             left_release_ignored: true,
             right_release_ignored: true,
+            left_press_focused_pane: true,
+            left_press_reported: true,
+            middle_press_reported: true,
+            right_press_reported: true,
             pointer: Some((57, 123)),
             x: 57,
             y: 123,
@@ -2707,6 +2908,147 @@ mod tests {
         assert!(mouse.left_release_ignored);
         assert!(!mouse.middle_release_ignored);
         assert!(mouse.right_release_ignored);
+
+        // No button is held for the application anymore.
+        assert_eq!(reported_presses(&mouse), [false; 3]);
+
+        // The pointer still has to move before a hint is launched.
+        assert!(mouse.block_hint_launcher_until_motion);
+
+        // The button is still held by the user, whose release launches nothing either.
+        assert!(mouse.left_press_focused_pane);
+
+        // Hints are held back for as long as they were before.
+        assert!(mouse.hint_launcher_held_back_since.is_some());
+    }
+
+    #[test]
+    fn hint_launcher_is_held_back_for_clicks_right_after_change() {
+        let threshold = Duration::from_millis(400);
+        let click = Instant::now();
+        let held_back = |since| {
+            let mouse = Mouse {
+                last_click_timestamp: click,
+                hint_launcher_held_back_since: since,
+                ..Mouse::default()
+            };
+            mouse.hint_launcher_held_back(threshold)
+        };
+
+        // Nothing is ever held back without a change the user hasn't aimed at.
+        assert!(!held_back(None));
+
+        assert!(held_back(Some(click)));
+        assert!(held_back(Some(click - Duration::from_millis(399))));
+
+        // A change which is long ago doesn't matter anymore.
+        assert!(!held_back(Some(click - Duration::from_millis(400))));
+        assert!(!held_back(Some(click - Duration::from_secs(60))));
+
+        // The last click was before the change, so it wasn't aimed at what is there now.
+        assert!(held_back(Some(click + Duration::from_millis(1))));
+        assert!(held_back(Some(click + Duration::from_secs(60))));
+    }
+
+    #[test]
+    fn holding_back_hint_launcher_starts_over() {
+        let mut mouse = Mouse::default();
+        assert_eq!(mouse.hint_launcher_held_back_since, None);
+
+        let before = Instant::now();
+        mouse.hold_back_hint_launcher(false);
+        let first = mouse.hint_launcher_held_back_since.unwrap();
+        assert!((before..=Instant::now()).contains(&first));
+        assert!(!mouse.block_hint_launcher_until_motion);
+
+        mouse.hold_back_hint_launcher(true);
+        let second = mouse.hint_launcher_held_back_since.unwrap();
+        assert!((first..=Instant::now()).contains(&second));
+        assert!(mouse.block_hint_launcher_until_motion);
+
+        // Only the motion of the pointer tells that the user is aiming with it again.
+        mouse.hold_back_hint_launcher(false);
+        assert!(mouse.hint_launcher_held_back_since.unwrap() >= second);
+        assert!(mouse.block_hint_launcher_until_motion);
+    }
+
+    /// Buttons whose press was reported, in the order left, middle, right.
+    fn reported_presses(mouse: &Mouse) -> [bool; 3] {
+        [mouse.left_press_reported, mouse.middle_press_reported, mouse.right_press_reported]
+    }
+
+    #[test]
+    fn reported_press_of_button_is_taken_once() {
+        let buttons = [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
+
+        for (index, button) in buttons.into_iter().enumerate() {
+            let mut mouse = Mouse::default();
+            assert!(!mouse.take_press_reported(button));
+
+            // Every button is tracked on its own.
+            mouse.set_press_reported(button, true);
+            let mut expected = [false; 3];
+            expected[index] = true;
+            assert_eq!(reported_presses(&mouse), expected, "{button:?}");
+
+            assert!(mouse.take_press_reported(button), "{button:?}");
+            assert!(!mouse.take_press_reported(button), "{button:?}");
+            assert_eq!(reported_presses(&mouse), [false; 3]);
+
+            // A press which isn't reported replaces the one which was.
+            mouse.set_press_reported(button, true);
+            mouse.set_press_reported(button, false);
+            assert_eq!(reported_presses(&mouse), [false; 3]);
+        }
+
+        // The state of all other buttons isn't tracked.
+        for button in [MouseButton::Back, MouseButton::Forward, MouseButton::Other(7)] {
+            let mut mouse = Mouse::default();
+            mouse.set_press_reported(button, true);
+            assert!(!mouse.take_press_reported(button));
+            assert_eq!(reported_presses(&mouse), [false; 3]);
+        }
+    }
+
+    #[test]
+    fn forgotten_press_leaves_no_button_held() {
+        let held = || Mouse {
+            left_button_state: ElementState::Pressed,
+            middle_button_state: ElementState::Pressed,
+            right_button_state: ElementState::Pressed,
+            left_press_focused_pane: true,
+            left_press_reported: true,
+            middle_press_reported: true,
+            right_press_reported: true,
+            ..Mouse::default()
+        };
+        let states = |mouse: &Mouse| {
+            [mouse.left_button_state, mouse.middle_button_state, mouse.right_button_state]
+        };
+
+        let buttons = [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
+        for (index, button) in buttons.into_iter().enumerate() {
+            let mut mouse = held();
+            mouse.forget_press(button);
+
+            // All other buttons are still held.
+            let mut expected_states = [ElementState::Pressed; 3];
+            expected_states[index] = ElementState::Released;
+            assert_eq!(states(&mouse), expected_states, "{button:?}");
+
+            let mut expected_reports = [true; 3];
+            expected_reports[index] = false;
+            assert_eq!(reported_presses(&mouse), expected_reports, "{button:?}");
+
+            // Only the left button is pressed for making its pane the active one.
+            assert_eq!(mouse.left_press_focused_pane, button != MouseButton::Left);
+        }
+
+        // The state of all other buttons isn't tracked.
+        let mut mouse = held();
+        mouse.forget_press(MouseButton::Back);
+        assert_eq!(states(&mouse), [ElementState::Pressed; 3]);
+        assert_eq!(reported_presses(&mouse), [true; 3]);
     }
 
     /// Buttons whose next release is ignored, in the order left, middle, right.

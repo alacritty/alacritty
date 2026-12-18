@@ -85,6 +85,23 @@ pub trait PaneHost {
     /// drag is only copied if `copy_selection` is set.
     fn release_mouse_buttons(&mut self, pane_id: PaneId, copy_selection: bool);
 
+    /// Handle the press of the left mouse button which has made a pane the active one.
+    ///
+    /// The old pane has never seen the press, so it is the first input of the mouse for the
+    /// new one.
+    ///
+    /// Returns `false` if the press wasn't handled, since the pointer isn't above the pane.
+    fn press_focused_pane(&mut self, pane_id: PaneId) -> bool;
+
+    /// Ignore the next release of the left mouse button, since no pane has handled its press.
+    fn ignore_left_release(&mut self);
+
+    /// Launch no hint with the mouse for a moment, since the user hasn't aimed at what is
+    /// below the pointer now.
+    ///
+    /// With `until_motion` set, no hint is launched before the pointer has moved either.
+    fn block_hint_launcher(&mut self, until_motion: bool);
+
     /// Stop the search of a pane without the user asking for it.
     ///
     /// Other than cancelling the search, this must neither select the focused match nor write to
@@ -158,29 +175,43 @@ impl Cause {
 ///
 /// No terminal may be locked while calling this.
 pub fn apply_pane_ops<H: PaneHost>(host: &mut H) {
-    for pane_op in host.take_pane_ops() {
-        match pane_op {
-            PaneOp::Create => split_pane(host, None),
-            PaneOp::Split(direction) => split_pane(host, Some(direction)),
-            PaneOp::FocusNext => {
-                if let Some(pane_id) = host.layout().next(host.active_pane()) {
-                    activate_pane(host, pane_id, Cause::User);
-                }
-            },
-            PaneOp::FocusPrevious => {
-                if let Some(pane_id) = host.layout().previous(host.active_pane()) {
-                    activate_pane(host, pane_id, Cause::User);
-                }
-            },
-            PaneOp::Close(pane_id) => {
-                // Closing the last pane closes its window.
-                if close_pane(host, pane_id, Cause::User).closes_window() {
-                    host.close_window();
-                }
-            },
+    // A press which is handled by the pane it has focused requests pane operations like every
+    // other input, which must be applied before the next event as well.
+    loop {
+        let pane_ops = host.take_pane_ops();
+        if pane_ops.is_empty() {
+            break;
         }
 
-        assert_panes_match_layout(host);
+        for pane_op in pane_ops {
+            apply_pane_op(host, pane_op);
+            assert_panes_match_layout(host);
+        }
+    }
+}
+
+/// Apply a single pane operation.
+fn apply_pane_op<H: PaneHost>(host: &mut H, pane_op: PaneOp) {
+    match pane_op {
+        PaneOp::Create => split_pane(host, None),
+        PaneOp::Split(direction) => split_pane(host, Some(direction)),
+        PaneOp::FocusNext => {
+            if let Some(pane_id) = host.layout().next(host.active_pane()) {
+                activate_pane(host, pane_id, Cause::User);
+            }
+        },
+        PaneOp::FocusPrevious => {
+            if let Some(pane_id) = host.layout().previous(host.active_pane()) {
+                activate_pane(host, pane_id, Cause::User);
+            }
+        },
+        PaneOp::Focus { pane_id, deliver_press } => focus_pane(host, pane_id, deliver_press),
+        PaneOp::Close(pane_id) => {
+            // Closing the last pane closes its window.
+            if close_pane(host, pane_id, Cause::User).closes_window() {
+                host.close_window();
+            }
+        },
     }
 }
 
@@ -273,6 +304,34 @@ pub fn activate_pane<H: PaneHost>(host: &mut H, pane_id: PaneId, cause: Cause) {
     host.enter_pane(pane_id);
 }
 
+/// Make the pane below the pointer the active one for a press of the left mouse button.
+///
+/// The press is handled by the pane once it is the active one if `deliver_press` is set, while
+/// the pane it has taken the focus from never sees it.
+///
+/// No terminal may be locked while calling this.
+pub fn focus_pane<H: PaneHost>(host: &mut H, pane_id: PaneId, deliver_press: bool) {
+    let old_pane_id = host.active_pane();
+    activate_pane(host, pane_id, Cause::User);
+
+    // The user had no way of telling what is below the pointer in a pane which wasn't the
+    // active one, whether the pane handles the press or not. The clicks right after the one
+    // which has changed the focus aren't aimed at a hint either.
+    if host.active_pane() != old_pane_id {
+        host.block_hint_launcher(false);
+    }
+
+    // Only the pane below the pointer handles the press, which requires it to be the active
+    // one by now.
+    let delivered =
+        deliver_press && host.active_pane() == pane_id && host.press_focused_pane(pane_id);
+
+    // The release of a press which no pane has handled isn't meant for any pane either.
+    if !delivered {
+        host.ignore_left_release();
+    }
+}
+
 /// Close a pane, handing its area to the panes it was sharing it with.
 ///
 /// The last remaining pane is never removed, since the entire window must be closed instead.
@@ -336,16 +395,23 @@ pub fn pane_exited<H: PaneHost>(host: &mut H, pane_id: PaneId) -> bool {
         return false;
     }
 
-    // Handle all input received by the active pane before it is replaced, to ensure another
-    // pane never receives input which wasn't meant for it.
-    if host.active_pane() == pane_id && host.layout().successor(pane_id).is_some() {
+    // Handle all input received before the exit while the panes are still where the user has
+    // seen them, to ensure no pane ever receives input which was aimed at another one. The
+    // window of a single pane isn't changed by its exit, so its input is left to it.
+    if host.layout().successor(pane_id).is_some() {
         host.flush_events();
     }
 
+    // The input might have closed the pane or any other one, so nothing which was true before
+    // it was handled is relied on.
     let removal = close_pane(host, pane_id, Cause::Exit);
 
-    // Update the display, since a different pane might be active now.
     if let Removal::Removed(()) = removal {
+        // The pointer is above different cells or even a different pane without the user
+        // having moved it there, so a click isn't aimed at the hint which is below it now.
+        host.block_hint_launcher(true);
+
+        // Update the display, since a different pane might be active now.
         host.update_display();
     }
 
@@ -393,6 +459,11 @@ mod tests {
         EnterPane(PaneId),
         RemovePane(PaneId),
         CloseWindow,
+
+        /// Press of the left mouse button handled by the pane it has focused.
+        PressPane(PaneId),
+
+        IgnoreLeftRelease,
     }
 
     /// Pane operation requested by an event.
@@ -403,6 +474,9 @@ mod tests {
 
         /// Close the pane handling the event.
         ClosePane,
+
+        /// Release the mouse buttons held above the pane handling the event.
+        ReleaseButtons,
     }
 
     #[derive(Debug, Copy, Clone)]
@@ -426,6 +500,11 @@ mod tests {
     /// Input of the window triggering a binding for a pane operation.
     fn binding(name: &'static str, request: Request) -> TestEvent {
         TestEvent { name, route: Route::Active, request }
+    }
+
+    /// Release of the mouse buttons by the user.
+    fn release(name: &'static str) -> TestEvent {
+        TestEvent { name, route: Route::Active, request: Request::ReleaseButtons }
     }
 
     /// Event emitted by the terminal of a pane.
@@ -454,6 +533,16 @@ mod tests {
 
         /// Pane with a mouse button held above it.
         held_buttons: Option<PaneId>,
+
+        /// Whether the pointer isn't above the pane which was focused by a press anymore.
+        pointer_left_pane: bool,
+
+        /// Pane operation requested by a pane handling the press which has focused it.
+        press_request: Option<PaneOp>,
+
+        /// Requests for launching no hint for a moment, with `true` for the ones which last
+        /// until the pointer has moved.
+        hint_launcher_blocks: Vec<bool>,
 
         /// Pane with an active search, which reserves a line of its terminal.
         searching: Option<PaneId>,
@@ -505,6 +594,9 @@ mod tests {
                 keeps_active_pane: false,
                 keeps_removed_panes: false,
                 held_buttons: None,
+                pointer_left_pane: false,
+                press_request: None,
+                hint_launcher_blocks: Vec::new(),
                 searching: None,
                 updated_for: Vec::new(),
                 rects: HashMap::new(),
@@ -637,6 +729,7 @@ mod tests {
             let is_active = self.panes.is_active(pane_id);
             let calls = &mut self.calls;
             let pane_ops = &mut self.pane_ops;
+            let held_buttons = &mut self.held_buttons;
             let update_display = handle(&mut |event: TestEvent| {
                 // Events are only handled by the pane they are addressed to.
                 match event.route {
@@ -654,6 +747,11 @@ mod tests {
                     Request::None => (),
                     Request::Op(pane_op) => pane_ops.push(pane_op),
                     Request::ClosePane => pane_ops.push(PaneOp::Close(pane_id)),
+                    // Buttons are only released for the pane which has seen their press.
+                    Request::ReleaseButtons if *held_buttons == Some(pane_id) => {
+                        *held_buttons = None;
+                    },
+                    Request::ReleaseButtons => (),
                 }
 
                 !pane_ops.is_empty()
@@ -724,6 +822,35 @@ mod tests {
                 self.held_buttons = None;
                 self.change(Call::ReleaseButtons(pane_id, copy_selection));
             }
+        }
+
+        fn press_focused_pane(&mut self, pane_id: PaneId) -> bool {
+            assert_eq!(self.locked, None, "pane pressed with locked terminal");
+
+            // Only the active pane receives the input of the mouse.
+            assert!(self.panes.is_active(pane_id), "pressed inactive pane");
+
+            // No button is pressed above a pane while another one still holds it.
+            assert!(self.held_buttons.is_none_or(|held| held == pane_id), "pressed twice");
+
+            if self.pointer_left_pane {
+                return false;
+            }
+
+            self.held_buttons = Some(pane_id);
+            self.pane_ops.extend(self.press_request.take());
+            self.change(Call::PressPane(pane_id));
+
+            true
+        }
+
+        fn ignore_left_release(&mut self) {
+            self.change(Call::IgnoreLeftRelease);
+        }
+
+        fn block_hint_launcher(&mut self, until_motion: bool) {
+            assert_eq!(self.locked, None, "hint launcher blocked with locked terminal");
+            self.hint_launcher_blocks.push(until_motion);
         }
 
         fn abort_search(&mut self, pane_id: PaneId) {
@@ -1138,21 +1265,139 @@ mod tests {
 
         assert!(!pane_exited(&mut window, b));
 
-        // The input stays queued, since the pane handling it doesn't change.
-        assert_eq!(window.calls, [Call::RemovePane(b), Call::UpdatePanes, Call::UpdateDisplay]);
-        assert_eq!(window.queue.len(), 1);
+        // The input is handled before the cells of the pane handling it are moved.
+        let expected = [
+            Call::FlushEvents,
+            Call::Event(a, "k1"),
+            Call::LockedDisplayUpdate(a),
+            Call::RemovePane(b),
+            Call::UpdatePanes,
+            Call::UpdateDisplay,
+        ];
+        assert_eq!(window.calls, expected);
+        assert_eq!(window.queue.len(), 0);
         assert_eq!(PaneHost::active_pane(&window), a);
         assert_eq!(window.pane_ids(), [a, c]);
     }
 
     #[test]
+    fn exit_of_background_pane_handles_queued_input_first() {
+        let (mut window, [a, b, c]) = TestWindow::new();
+        window.queue = vec![press("press", c), pane_event(b, "b1"), key("k1")];
+
+        assert!(!pane_exited(&mut window, b));
+
+        // The press was aimed at a pane of the layout the user has seen, so it is handled
+        // before the panes are moved.
+        assert_eq!(window.handled(), [(a, "press"), (b, "b1"), (c, "k1")]);
+        let order = [
+            Call::FlushEvents,
+            Call::Event(a, "press"),
+            Call::EnterPane(c),
+            Call::PressPane(c),
+            Call::Event(c, "k1"),
+            Call::RemovePane(b),
+            Call::UpdatePanes,
+            Call::UpdateDisplay,
+        ];
+        let positions: Vec<_> = order.into_iter().map(|call| window.position(call)).collect();
+        assert!(positions.is_sorted(), "{:?}", window.calls);
+
+        assert_eq!(window.queue.len(), 0);
+        assert_eq!(PaneHost::active_pane(&window), c);
+        assert_eq!(window.pane_ids(), [a, c]);
+
+        // Hints are held back by the click changing the focus and by the exit.
+        assert_eq!(window.hint_launcher_blocks, [false, true]);
+    }
+
+    #[test]
+    fn exit_of_pane_focused_by_queued_press_releases_its_buttons() {
+        let (mut window, [a, b, c]) = TestWindow::new();
+        window.queue = vec![press("press", b)];
+
+        assert!(!pane_exited(&mut window, b));
+
+        // The pane has handled the press before its exit is, with the button still being held
+        // once it is replaced by the pane taking over. Nothing is copied by a release the
+        // user didn't make.
+        let order = [
+            Call::Event(a, "press"),
+            Call::EnterPane(b),
+            Call::PressPane(b),
+            Call::ReleaseButtons(b, false),
+            Call::LeavePane(b),
+            Call::EnterPane(c),
+            Call::RemovePane(b),
+        ];
+        let positions: Vec<_> = order.into_iter().map(|call| window.position(call)).collect();
+        assert!(positions.is_sorted(), "{:?}", window.calls);
+        assert!(!window.calls.contains(&Call::ReleaseButtons(b, true)));
+
+        assert_eq!(window.held_buttons, None);
+        assert_eq!(PaneHost::active_pane(&window), c);
+        assert_eq!(window.pane_ids(), [a, c]);
+    }
+
+    #[test]
+    fn release_queued_before_exit_is_the_release_of_the_user() {
+        // The cells of the active pane are moved by the exit of the other one.
+        let (mut window, [a, b]) = TestWindow::new();
+        window.held_buttons = Some(a);
+        window.queue = vec![release("release")];
+
+        assert!(!pane_exited(&mut window, b));
+
+        // The user has released the buttons before the exit, so there is nothing left which
+        // would have to be released without the user asking for it.
+        assert_eq!(window.handled(), [(a, "release")]);
+        assert!(window.position(Call::Event(a, "release")) < window.position(Call::RemovePane(b)));
+        assert!(!window.calls.iter().any(|call| matches!(call, Call::ReleaseButtons(..))));
+        assert_eq!(window.held_buttons, None);
+        assert_eq!(window.rects[&a], AREA);
+    }
+
+    #[test]
+    fn exit_handles_pane_closed_by_queued_input() {
+        // The pane which has exited is closed by input which was queued before its exit.
+        let (mut window, [a, b, c]) = TestWindow::new();
+        window.queue = vec![binding("focus next", Request::Op(PaneOp::FocusNext))];
+        window.queue.push(binding("close", Request::ClosePane));
+        window.queue.push(key("k1"));
+
+        assert!(!pane_exited(&mut window, b));
+
+        assert_eq!(window.handled(), [(a, "focus next"), (b, "close"), (c, "k1")]);
+        assert_eq!(window.pane_ids(), [a, c]);
+
+        // Nothing is left to do for the exit itself, with the pane being removed only once.
+        assert!(window.position(Call::RemovePane(b)) < window.position(Call::Event(c, "k1")));
+        assert!(!window.calls.contains(&Call::UpdateDisplay));
+        assert!(window.hint_launcher_blocks.is_empty());
+
+        // All other panes are closed by the queued input, so the pane which has exited is
+        // the last one by the time its exit is handled.
+        let (mut window, [a, b]) = TestWindow::new();
+        window.queue = vec![binding("close", Request::ClosePane)];
+
+        assert!(pane_exited(&mut window, b));
+
+        assert_eq!(window.handled(), [(a, "close")]);
+        assert_eq!(window.pane_ids(), [b]);
+        assert!(!window.calls.contains(&Call::RemovePane(b)));
+    }
+
+    #[test]
     fn exit_of_last_pane_closes_window() {
         let (mut window, [a]) = TestWindow::new();
+        window.queue = vec![key("k1")];
 
         assert!(pane_exited(&mut window, a));
 
-        // Closing the window is up to the caller, which owns it.
+        // Closing the window is up to the caller, which owns it. The input of a window which
+        // isn't split is left to it as well.
         assert_eq!(window.calls, []);
+        assert_eq!(window.queue.len(), 1);
         assert_eq!(window.pane_ids(), [a]);
     }
 
@@ -1306,15 +1551,10 @@ mod tests {
 
         // The old pane loses its search with the focus, so it is sized without the line of the
         // search right away instead of being resized a second time.
-        let expected = [
-            Call::SpawnPane(created),
-            Call::AbortSearch(a),
-            Call::UpdatePanes,
-            Call::AbortSearch(a),
-            Call::LeavePane(a),
-            Call::EnterPane(created),
-        ];
-        assert_eq!(window.calls, expected);
+        let aborted = window.calls.iter().position(|call| *call == Call::AbortSearch(a));
+        let updated = window.position(Call::UpdatePanes);
+        assert!(aborted.is_some_and(|aborted| aborted < updated), "{:?}", window.calls);
+        assert!(updated < window.position(Call::EnterPane(created)));
         assert_eq!(window.searching, None);
     }
 
@@ -1325,7 +1565,9 @@ mod tests {
 
         assert!(!pane_exited(&mut window, b));
 
-        assert_eq!(window.calls, [Call::RemovePane(b), Call::UpdatePanes, Call::UpdateDisplay]);
+        let expected =
+            [Call::FlushEvents, Call::RemovePane(b), Call::UpdatePanes, Call::UpdateDisplay];
+        assert_eq!(window.calls, expected);
         assert_eq!(window.searching, Some(a));
     }
 
@@ -1363,6 +1605,7 @@ mod tests {
         assert!(!pane_exited(&mut window, b));
 
         let expected = [
+            Call::FlushEvents,
             Call::ReleaseButtons(a, false),
             Call::RemovePane(b),
             Call::UpdatePanes,
@@ -1382,7 +1625,9 @@ mod tests {
         // Only the other pane on the right takes over the area of the closed one.
         assert!(!pane_exited(&mut window, c));
 
-        assert_eq!(window.calls, [Call::RemovePane(c), Call::UpdatePanes, Call::UpdateDisplay]);
+        let expected =
+            [Call::FlushEvents, Call::RemovePane(c), Call::UpdatePanes, Call::UpdateDisplay];
+        assert_eq!(window.calls, expected);
         assert_eq!(window.held_buttons, Some(a));
         assert_eq!(window.rects[&a], rect);
         assert_eq!(window.pane_ids(), [a, b]);
@@ -1488,6 +1733,281 @@ mod tests {
         let created = PaneHost::active_pane(&window);
         assert_ne!(created, a);
         assert_eq!(window.handled(), [(a, "create"), (created, "k1")]);
+    }
+
+    /// Press of the left mouse button above the content of another pane.
+    fn press(name: &'static str, pane_id: PaneId) -> TestEvent {
+        binding(name, Request::Op(PaneOp::Focus { pane_id, deliver_press: true }))
+    }
+
+    #[test]
+    fn click_focuses_pane_before_it_handles_the_press() {
+        let (mut window, [a, b, c]) = TestWindow::new();
+        window.held_buttons = Some(a);
+        window.searching = Some(a);
+
+        window.apply(vec![PaneOp::Focus { pane_id: c, deliver_press: true }]);
+
+        // The old pane is left like for every other change of the focus, before the new pane
+        // receives the press as its first input.
+        let expected = [
+            Call::ReleaseButtons(a, true),
+            Call::AbortSearch(a),
+            Call::LeavePane(a),
+            Call::EnterPane(c),
+            Call::PressPane(c),
+        ];
+        assert_eq!(window.calls, expected);
+        assert_eq!(PaneHost::active_pane(&window), c);
+        assert_eq!(window.held_buttons, Some(c));
+        assert_eq!(window.searching, None);
+        assert_eq!(window.pane_ids(), [a, b, c]);
+    }
+
+    #[test]
+    fn click_on_frame_focuses_pane_without_press() {
+        let (mut window, [a, b]) = TestWindow::new();
+
+        window.apply(vec![PaneOp::Focus { pane_id: b, deliver_press: false }]);
+
+        // The release of the user isn't meant for the pane either.
+        let expected =
+            [Call::AbortSearch(a), Call::LeavePane(a), Call::EnterPane(b), Call::IgnoreLeftRelease];
+        assert_eq!(window.calls, expected);
+        assert_eq!(PaneHost::active_pane(&window), b);
+        assert_eq!(window.held_buttons, None);
+    }
+
+    #[test]
+    fn click_on_missing_pane_is_ignored() {
+        let (mut window, [a, b, c]) = TestWindow::new();
+        window.apply(vec![PaneOp::Close(b)]);
+        window.calls.clear();
+
+        // Neither a pane which was closed nor one which has never existed handles the press.
+        for pane_id in [b, PaneId::next()] {
+            for deliver_press in [true, false] {
+                window.apply(vec![PaneOp::Focus { pane_id, deliver_press }]);
+            }
+        }
+
+        assert_eq!(window.calls, [Call::IgnoreLeftRelease; 4]);
+        assert_eq!(PaneHost::active_pane(&window), a);
+        assert_eq!(window.pane_ids(), [a, c]);
+    }
+
+    #[test]
+    fn click_without_focus_change_is_ignored() {
+        let (mut window, [a, b]) = TestWindow::new();
+        window.keeps_active_pane = true;
+
+        window.apply(vec![PaneOp::Focus { pane_id: b, deliver_press: true }]);
+
+        // A pane which isn't the active one never receives input of the mouse.
+        assert_eq!(PaneHost::active_pane(&window), a);
+        assert!(!window.calls.contains(&Call::PressPane(a)));
+        assert!(!window.calls.contains(&Call::PressPane(b)));
+        assert_eq!(window.calls.last(), Some(&Call::IgnoreLeftRelease));
+        assert_eq!(window.position(Call::IgnoreLeftRelease), window.calls.len() - 1);
+    }
+
+    #[test]
+    fn click_is_ignored_once_pointer_has_left_pane() {
+        let (mut window, [a, b]) = TestWindow::new();
+        window.pointer_left_pane = true;
+
+        window.apply(vec![PaneOp::Focus { pane_id: b, deliver_press: true }]);
+
+        // The pane keeps the focus, but its terminal sees neither the press nor its release.
+        let expected =
+            [Call::AbortSearch(a), Call::LeavePane(a), Call::EnterPane(b), Call::IgnoreLeftRelease];
+        assert_eq!(window.calls, expected);
+        assert_eq!(window.held_buttons, None);
+    }
+
+    #[test]
+    fn click_on_active_pane_is_handled_by_it() {
+        let (mut window, [a, _]) = TestWindow::new();
+
+        window.apply(vec![PaneOp::Focus { pane_id: a, deliver_press: true }]);
+        assert_eq!(window.calls, [Call::PressPane(a)]);
+
+        window.calls.clear();
+        window.apply(vec![PaneOp::Focus { pane_id: a, deliver_press: false }]);
+        assert_eq!(window.calls, [Call::IgnoreLeftRelease]);
+    }
+
+    #[test]
+    fn click_focuses_held_pane_of_exited_shell() {
+        let (mut window, [a, b]) = TestWindow::new();
+        window.hold = true;
+        assert!(!pane_exited(&mut window, b));
+
+        window.apply(vec![PaneOp::Focus { pane_id: b, deliver_press: true }]);
+
+        // The pane is still part of the window, so it is focused like every other pane.
+        let expected =
+            [Call::AbortSearch(a), Call::LeavePane(a), Call::EnterPane(b), Call::PressPane(b)];
+        assert_eq!(window.calls, expected);
+        assert_eq!(PaneHost::active_pane(&window), b);
+        assert_eq!(window.pane_ids(), [a, b]);
+
+        // Nothing has moved for the exit of a pane which is held.
+        assert_eq!(window.hint_launcher_blocks, [false]);
+    }
+
+    #[test]
+    fn input_after_click_reaches_focused_pane() {
+        let (mut window, [a, b, _]) = TestWindow::new();
+
+        window.handle(vec![key("k1"), press("press", b), key("release"), key("k2")]);
+
+        // The old pane only decides that the press isn't meant for it, while the release and
+        // everything else which was received after the press is handled by the new pane.
+        let handled = [(a, "k1"), (a, "press"), (b, "release"), (b, "k2")];
+        assert_eq!(window.handled(), handled);
+
+        let pressed = window.position(Call::PressPane(b));
+        assert!(window.position(Call::EnterPane(b)) < pressed);
+        assert!(pressed < window.position(Call::Event(b, "release")));
+        assert!(!window.calls.contains(&Call::IgnoreLeftRelease));
+    }
+
+    #[test]
+    fn successive_clicks_focus_one_pane_after_another() {
+        let (mut window, [a, b, c]) = TestWindow::new();
+
+        window.handle(vec![press("press b", b), press("press c", c), key("k1")]);
+
+        // The second press is only handled once the first one was, so it takes the focus from
+        // the pane which was focused by the first press.
+        assert_eq!(window.handled(), [(a, "press b"), (b, "press c"), (c, "k1")]);
+
+        let order = [
+            Call::EnterPane(b),
+            Call::PressPane(b),
+            Call::Event(b, "press c"),
+            Call::ReleaseButtons(b, true),
+            Call::LeavePane(b),
+            Call::EnterPane(c),
+            Call::PressPane(c),
+            Call::Event(c, "k1"),
+        ];
+        let positions: Vec<_> = order.into_iter().map(|call| window.position(call)).collect();
+        assert!(positions.is_sorted(), "{:?}", window.calls);
+        assert_eq!(window.held_buttons, Some(c));
+    }
+
+    #[test]
+    fn pane_operations_of_handled_press_are_applied_before_next_event() {
+        let (mut window, [a, b, c]) = TestWindow::new();
+        window.press_request = Some(PaneOp::FocusNext);
+
+        window.handle(vec![press("press", b), key("k1")]);
+
+        // The press triggers the bindings of the mouse like every other press.
+        assert_eq!(window.handled(), [(a, "press"), (c, "k1")]);
+        assert!(window.position(Call::PressPane(b)) < window.position(Call::EnterPane(c)));
+    }
+
+    #[test]
+    fn exit_blocks_hint_launcher_until_pointer_moves() {
+        // The pointer is above a different pane or different cells without having moved.
+        for exited in 0..2 {
+            let (mut window, ids) = TestWindow::new::<2>();
+            assert!(!pane_exited(&mut window, ids[exited]));
+            assert_eq!(window.hint_launcher_blocks, [true]);
+        }
+
+        // Nothing has changed for the exit of a pane which is gone already.
+        let (mut window, [_, b]) = TestWindow::new();
+        window.apply(vec![PaneOp::Close(b)]);
+        assert!(!pane_exited(&mut window, b));
+        assert!(window.hint_launcher_blocks.is_empty());
+
+        // A click of the user never requires the pointer to move.
+        let (mut window, [_, _, c]) = TestWindow::new();
+        window.apply(vec![PaneOp::Focus { pane_id: c, deliver_press: true }]);
+        assert!(!window.hint_launcher_blocks.contains(&true));
+
+        // The last pane takes its window with it.
+        let (mut window, [a]) = TestWindow::new();
+        assert!(pane_exited(&mut window, a));
+        assert!(window.hint_launcher_blocks.is_empty());
+    }
+
+    #[test]
+    fn click_changing_focus_holds_back_hint_launcher() {
+        // The pane handles the press which has focused it.
+        let (mut window, [_, b]) = TestWindow::new();
+        window.apply(vec![PaneOp::Focus { pane_id: b, deliver_press: true }]);
+        assert_eq!(window.hint_launcher_blocks, [false]);
+
+        // The press was above the frame of the pane.
+        let (mut window, [_, b]) = TestWindow::new();
+        window.apply(vec![PaneOp::Focus { pane_id: b, deliver_press: false }]);
+        assert_eq!(window.hint_launcher_blocks, [false]);
+
+        // The pointer has left the pane before it could handle the press.
+        let (mut window, [_, b]) = TestWindow::new();
+        window.pointer_left_pane = true;
+        window.apply(vec![PaneOp::Focus { pane_id: b, deliver_press: true }]);
+        assert_eq!(window.hint_launcher_blocks, [false]);
+
+        // Every click which changes the focus starts over.
+        let (mut window, [a, b]) = TestWindow::new();
+        window.handle(vec![press("press b", b), release("release"), press("press a", a)]);
+        assert_eq!(window.hint_launcher_blocks, [false, false]);
+    }
+
+    #[test]
+    fn click_without_focus_change_never_holds_back_hint_launcher() {
+        // The pane is the active one already.
+        let (mut window, [a, _]) = TestWindow::new();
+        for deliver_press in [true, false] {
+            window.apply(vec![PaneOp::Focus { pane_id: a, deliver_press }]);
+        }
+        assert!(window.hint_launcher_blocks.is_empty());
+
+        // The pane is gone or has never existed.
+        let (mut window, [_, b, _]) = TestWindow::new();
+        window.apply(vec![PaneOp::Close(b)]);
+        for pane_id in [b, PaneId::next()] {
+            for deliver_press in [true, false] {
+                window.apply(vec![PaneOp::Focus { pane_id, deliver_press }]);
+            }
+        }
+        assert!(window.hint_launcher_blocks.is_empty());
+
+        // The window has refused to change its active pane.
+        let (mut window, [_, b]) = TestWindow::new();
+        window.keeps_active_pane = true;
+        window.apply(vec![PaneOp::Focus { pane_id: b, deliver_press: true }]);
+        assert!(window.hint_launcher_blocks.is_empty());
+
+        // There is no other pane in a window which isn't split.
+        let (mut window, [a]) = TestWindow::new();
+        for pane_id in [a, PaneId::next()] {
+            for deliver_press in [true, false] {
+                window.apply(vec![PaneOp::Focus { pane_id, deliver_press }]);
+            }
+        }
+        assert!(window.hint_launcher_blocks.is_empty());
+    }
+
+    #[test]
+    fn pane_operations_of_keyboard_never_hold_back_hint_launcher() {
+        // The user knows where the focus is moved to by a key binding, which the pointer isn't
+        // involved in.
+        let (mut window, [a, b, _]) = TestWindow::new();
+        window.apply(vec![PaneOp::FocusNext, PaneOp::FocusPrevious, PaneOp::FocusPrevious]);
+        window.apply(vec![PaneOp::Create, PaneOp::Split(SplitDirection::Down)]);
+        window.apply(vec![PaneOp::Close(a), PaneOp::Close(b)]);
+        window.apply(vec![PaneOp::Close(PaneHost::active_pane(&window))]);
+
+        assert_eq!(window.pane_ids().len(), 2);
+        assert!(window.calls.iter().any(|call| matches!(call, Call::EnterPane(_))));
+        assert!(window.hint_launcher_blocks.is_empty());
     }
 
     #[test]

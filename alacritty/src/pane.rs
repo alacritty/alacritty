@@ -62,6 +62,11 @@ pub enum PaneOp {
     /// Make the pane before the active one the active pane.
     FocusPrevious,
 
+    /// Make the pane below the pointer the active one, for a press of the left mouse button.
+    ///
+    /// The pane handles the press itself once it is the active one if `deliver_press` is set.
+    Focus { pane_id: PaneId, deliver_press: bool },
+
     /// Close a pane, or its entire window if it is the last pane.
     Close(PaneId),
 }

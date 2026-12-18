@@ -129,6 +129,9 @@ and the previous pane using <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>{</kbd> or
 with the panes on the left or at the top of a split coming before the ones on
 its right or at its bottom. Focusing wraps around at both ends.
 
+A pane is also focused by clicking it with the left mouse button, which is
+described in the Mouse section below.
+
 Keyboard input, IME, the blinking cursor, hints, the search bar and the message
 bar belong to the focused pane, and the window title follows it. All other
 panes show the cursor of an unfocused window, which is hollow unless
@@ -166,18 +169,46 @@ flag, a pane stays open after its shell has exited until it is closed using the
 
 ### Mouse
 
-The mouse only works in the focused pane for now. Clicks, selection, scrolling
-and mouse reporting act on the focused pane, while the pointer does nothing
-above another pane or a frame, other than continuing a selection which was
-started in the focused pane. The focus can't be changed with the mouse yet, so
-the keyboard has to be used for it. As long as the pointer hasn't been moved
-above the window, the mouse wheel scrolls the focused pane.
+While a window has more than one pane, pressing the left mouse button on a pane
+which is not focused focuses it. The same click also acts in that pane like any
+other click. It starts a selection, so dragging selects text and a double click
+selects a word. If the application in that pane has enabled mouse reporting,
+the click is reported to it with a position relative to that pane.
+
+A press on the frame of another pane only focuses that pane, so nothing is
+selected or reported to its application. Every pane has its own frame, which
+means that the line between two panes is split in half, with each half
+belonging to the pane next to it. A press on the frame of the focused pane does
+nothing, and the frames can't be dragged to resize the panes.
+
+Only the left mouse button changes the focus. The middle and right mouse
+buttons and the mouse wheel do nothing above another pane or a frame, and touch
+input never changes the focus. Moving the pointer doesn't change the focus
+either, so a selection which was started in the focused pane continues while
+the pointer is dragged above another pane or a frame. As long as the pointer
+hasn't been moved above the window, the mouse wheel scrolls the focused pane.
+
+The click which focuses a pane never triggers a hint, so it doesn't open a URL
+or hyperlink, no matter how long the button is held. Hints aren't highlighted
+in a pane which is not focused, so there is no way to see what the click would
+open. For 400 milliseconds after a click has changed the focus, other clicks
+don't trigger hints either. A click which was held back this way isn't
+repeated, so click again after a short pause.
 
 A mouse button which is held while the focus changes, or while the focused pane
 is split, closed or resized by another pane closing, is released at that
 moment. A selection which was being dragged is finished and copied as if the
 button had been let go, and the actual release of the button is ignored. The
 selection is not copied when the shell of a pane exiting has caused the change.
+
+After a pane has closed because its shell has exited, clicks don't trigger
+hints until the pointer has moved and 400 milliseconds have passed. The
+remaining panes are resized at that moment, which can put different text below
+a pointer which is resting.
+
+Hints which are triggered using the keyboard are never held back. Switching,
+splitting and closing panes using key bindings doesn't hold back the hints of
+the next click either.
 
 ### Limitations
 

@@ -20,6 +20,7 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 - macOS window menu and associated key bindings
 - Panes to split a window into multiple terminals shown side by side, with a frame marking the
     focused pane
+- Ability to focus a pane by clicking it with the left mouse button
 - `SplitRight` key binding action, bound to `Ctrl+Shift+D` (`Cmd+D` on macOS)
 - `SplitDown` key binding action, bound to `Ctrl+Shift+E` (`Cmd+Shift+D` on macOS)
 - `CreateNewPane` key binding action to split a pane along its longer side, without default binding
@@ -48,6 +49,8 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 - Unbounded per-cell memory usage for zero-width cells
 - Unbounded Kitty keyboard mode stack size
 - Keyboard and mouse bindings missing from `alacritty msg get-config` output
+- Crash when leaving a vi mode search after the terminal became narrower than the column the
+    search was started at
 
 ## 0.17.0
 

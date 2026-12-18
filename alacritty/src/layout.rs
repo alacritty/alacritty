@@ -104,6 +104,16 @@ pub enum SplitDirection {
     Down,
 }
 
+/// Part of a pane containing a pixel of its window.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum PaneHit {
+    /// The pixel belongs to the content of the pane.
+    Content(PaneId),
+
+    /// The pixel belongs to the frame around the content of the pane.
+    Frame(PaneId),
+}
+
 impl SplitDirection {
     /// Direction for splitting a tile along its longer side.
     pub fn for_tile(tile: Rect) -> Self {
@@ -468,15 +478,22 @@ impl Layout {
     }
 
     /// Pane with the tile containing a pixel, with the window's panes covering `area`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "panes can't be focused with the pointer yet")
-    )]
-    pub fn pane_at(&self, area: Rect, x: u32, y: u32) -> Option<PaneId> {
+    fn pane_at(&self, area: Rect, x: u32, y: u32) -> Option<PaneId> {
         self.tiles(area)
             .into_iter()
             .find(|(_, tile)| tile.contains(x, y))
             .map(|(pane_id, _)| pane_id)
+    }
+
+    /// Part of a pane which contains a pixel, with the window's panes covering `area`.
+    ///
+    /// The pane is the one with the tile containing the pixel. Every pixel of its tile which
+    /// isn't part of its content rectangle belongs to its frame, see [`Self::rects`].
+    pub fn hit_test(&self, area: Rect, frame: u32, x: u32, y: u32) -> Option<PaneHit> {
+        let pane_id = self.pane_at(area, x, y)?;
+        let in_content = self.rect(area, frame, pane_id).is_some_and(|rect| rect.contains(x, y));
+
+        Some(if in_content { PaneHit::Content(pane_id) } else { PaneHit::Frame(pane_id) })
     }
 
     /// Pane at an offset from the supplied one in visual order, wrapping around.
@@ -1271,6 +1288,106 @@ mod tests {
         assert_eq!(layout.pane_at(area, 900, 50), None);
         assert_eq!(layout.pane_at(area, 100, 650), None);
         assert_eq!(layout.pane_at(area, 0, 0), None);
+    }
+
+    #[test]
+    fn hit_test_tells_content_from_frame() {
+        let (layout, [a, b, c, d, e]) = nested_layout();
+        let area = Rect::new(100, 50, 800, 600);
+
+        // The content of the first pane is the rectangle from 102x52 to 497x347.
+        assert_eq!(layout.hit_test(area, 2, 102, 52), Some(PaneHit::Content(a)));
+        assert_eq!(layout.hit_test(area, 2, 300, 200), Some(PaneHit::Content(a)));
+        assert_eq!(layout.hit_test(area, 2, 497, 347), Some(PaneHit::Content(a)));
+
+        // Every other pixel of its tile is part of its frame.
+        assert_eq!(layout.hit_test(area, 2, 100, 50), Some(PaneHit::Frame(a)));
+        assert_eq!(layout.hit_test(area, 2, 101, 200), Some(PaneHit::Frame(a)));
+        assert_eq!(layout.hit_test(area, 2, 300, 51), Some(PaneHit::Frame(a)));
+        assert_eq!(layout.hit_test(area, 2, 498, 200), Some(PaneHit::Frame(a)));
+        assert_eq!(layout.hit_test(area, 2, 499, 349), Some(PaneHit::Frame(a)));
+        assert_eq!(layout.hit_test(area, 2, 300, 348), Some(PaneHit::Frame(a)));
+
+        // The frames of neighboring panes meet at the edge which is shared by their tiles.
+        assert_eq!(layout.hit_test(area, 2, 500, 200), Some(PaneHit::Frame(b)));
+        assert_eq!(layout.hit_test(area, 2, 501, 200), Some(PaneHit::Frame(b)));
+        assert_eq!(layout.hit_test(area, 2, 502, 200), Some(PaneHit::Content(b)));
+        assert_eq!(layout.hit_test(area, 2, 200, 350), Some(PaneHit::Frame(c)));
+        assert_eq!(layout.hit_test(area, 2, 200, 352), Some(PaneHit::Content(c)));
+        assert_eq!(layout.hit_test(area, 2, 299, 400), Some(PaneHit::Frame(c)));
+        assert_eq!(layout.hit_test(area, 2, 300, 400), Some(PaneHit::Frame(e)));
+        assert_eq!(layout.hit_test(area, 2, 302, 400), Some(PaneHit::Content(e)));
+        assert_eq!(layout.hit_test(area, 2, 897, 647), Some(PaneHit::Content(d)));
+        assert_eq!(layout.hit_test(area, 2, 899, 649), Some(PaneHit::Frame(d)));
+
+        // Pixels outside of the area belong to no pane.
+        assert_eq!(layout.hit_test(area, 2, 99, 50), None);
+        assert_eq!(layout.hit_test(area, 2, 100, 49), None);
+        assert_eq!(layout.hit_test(area, 2, 900, 50), None);
+        assert_eq!(layout.hit_test(area, 2, 100, 650), None);
+        assert_eq!(layout.hit_test(area, 2, 0, 0), None);
+        assert_eq!(layout.hit_test(area, 2, u32::MAX, u32::MAX), None);
+
+        // Panes without a frame only have content.
+        assert_eq!(layout.hit_test(area, 0, 100, 50), Some(PaneHit::Content(a)));
+        assert_eq!(layout.hit_test(area, 0, 500, 349), Some(PaneHit::Content(b)));
+    }
+
+    #[test]
+    fn hit_test_of_single_pane_is_always_its_content() {
+        let (layout, [a]) = split_layout(&[]);
+        let area = Rect::new(100, 50, 800, 600);
+
+        // The only pane of a window has no frame.
+        for (x, y) in [(100, 50), (101, 51), (500, 300), (899, 649)] {
+            assert_eq!(layout.hit_test(area, 2, x, y), Some(PaneHit::Content(a)));
+        }
+        assert_eq!(layout.hit_test(area, 2, 99, 50), None);
+        assert_eq!(layout.hit_test(area, 2, 900, 649), None);
+
+        // A window of a single pixel still has its pane.
+        let area = Rect::new(0, 0, 1, 1);
+        assert_eq!(layout.hit_test(area, 2, 0, 0), Some(PaneHit::Content(a)));
+        assert_eq!(layout.hit_test(area, 2, 1, 0), None);
+        assert_eq!(layout.hit_test(Rect::new(0, 0, 0, 0), 2, 0, 0), None);
+    }
+
+    #[test]
+    fn hit_test_is_total_for_tiny_areas() {
+        let (layout, _) = nested_layout();
+
+        for (width, height) in (0..12).flat_map(|width| (0..12).map(move |height| (width, height)))
+        {
+            let area = Rect::new(3, 4, width, height);
+            let tiles = layout.tiles(area);
+
+            for frame in [0, 1, 2, 5] {
+                let rects = layout.rects(area, frame);
+
+                for (x, y) in (0..20).flat_map(|x| (0..20).map(move |y| (x, y))) {
+                    // The pane is always the one with the tile of the pixel, even if the
+                    // content of another pane reaches beyond its empty tile.
+                    let expected = layout.pane_at(area, x, y).map(|pane_id| {
+                        assert!(tile(&tiles, pane_id).contains(x, y), "{x}x{y} in {area:?}");
+
+                        if tile(&rects, pane_id).contains(x, y) {
+                            PaneHit::Content(pane_id)
+                        } else {
+                            PaneHit::Frame(pane_id)
+                        }
+                    });
+
+                    let hit = layout.hit_test(area, frame, x, y);
+                    assert_eq!(hit, expected, "{x}x{y} in {area:?} with frame {frame}");
+                    assert_eq!(hit.is_some(), area.contains(x, y));
+                }
+            }
+        }
+
+        // A window of a single pixel belongs to the pane with the only tile which isn't empty.
+        let area = Rect::new(0, 0, 1, 1);
+        let owner = layout.pane_at(area, 0, 0).unwrap();
+        assert_eq!(layout.hit_test(area, 2, 0, 0), Some(PaneHit::Content(owner)));
     }
 
     #[test]

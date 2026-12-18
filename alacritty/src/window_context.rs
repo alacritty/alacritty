@@ -13,7 +13,7 @@ use glutin::display::GetGlDisplay;
 use glutin::platform::x11::X11GlConfigExt;
 use log::error;
 use serde_json as json;
-use winit::event::{Event as WinitEvent, Modifiers, WindowEvent};
+use winit::event::{Event as WinitEvent, Modifiers, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::raw_window_handle::HasDisplayHandle;
 use winit::window::WindowId;
@@ -960,6 +960,23 @@ impl PaneHost for EventHandler<'_> {
         }
 
         self.with_pane(pane_id, |processor| processor.release_mouse_buttons(copy_selection));
+    }
+
+    fn press_focused_pane(&mut self, pane_id: PaneId) -> bool {
+        // The mouse of the window always belongs to its active pane.
+        if !self.window.panes.is_active(pane_id) {
+            return false;
+        }
+
+        self.with_pane(pane_id, |processor| processor.focus_press()).unwrap_or(false)
+    }
+
+    fn ignore_left_release(&mut self) {
+        self.window.mouse.ignore_next_release(MouseButton::Left);
+    }
+
+    fn block_hint_launcher(&mut self, until_motion: bool) {
+        self.window.mouse.hold_back_hint_launcher(until_motion);
     }
 
     fn abort_search(&mut self, pane_id: PaneId) {

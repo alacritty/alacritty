@@ -867,8 +867,9 @@ _https://docs.rs/winit/latest/winit/keyboard/enum.Key.html#variant.Dead_
 			runs the shell set in _terminal.shell_ and receives the focus.
 			Nothing happens if either half would be smaller than 10 columns by
 			3 lines. While a window is split, every pane has a thin frame which
-			uses _colors.normal.blue_ for the focused pane, and the mouse only
-			works in the focused pane.
+			uses _colors.normal.blue_ for the focused pane. Clicking another
+			pane with the left mouse button focuses it, while the other mouse
+			buttons and the mouse wheel only act on the focused pane.
 		*SplitDown*
 			Split the focused pane like _SplitRight_, placing the new pane below
 			it.
