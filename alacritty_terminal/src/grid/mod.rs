@@ -263,11 +263,6 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             return;
         }
 
-        // Update display offset when not pinned to active area.
-        if self.display_offset != 0 {
-            self.display_offset = min(self.display_offset + positions, self.max_scroll_limit);
-        }
-
         // Only rotate the entire history if the active region starts at the top.
         if region.start == 0 {
             // Create scrollback for the new lines.
@@ -292,6 +287,11 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             let screen_lines = self.screen_lines() as i32;
             for i in (region.end.0..screen_lines).rev().map(Line::from) {
                 self.raw.swap(i, i - positions);
+            }
+
+            // Update display offset when not pinned to active area.
+            if self.display_offset != 0 {
+                self.display_offset = min(self.display_offset + positions, self.history_size());
             }
         } else {
             // Rotate lines without moving anything into history.
