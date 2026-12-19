@@ -226,7 +226,7 @@ impl<'a> RenderDamageIterator<'a> {
     #[inline]
     fn rect_for_line(&self, line_damage: LineDamageBounds) -> Rect {
         let size_info = &self.size_info;
-        let y_top = size_info.height() - size_info.padding_y();
+        let y_top = size_info.height() - size_info.padding_top();
         let x = size_info.padding_x() + line_damage.left as u32 * size_info.cell_width();
         let y = y_top as i32 - (line_damage.line + 1) as i32 * size_info.cell_height() as i32;
         let width = (line_damage.right - line_damage.left + 1) as u32 * size_info.cell_width();
@@ -315,6 +315,7 @@ mod tests {
             cell_size as f32,
             2.,
             2.,
+            2.,
             true,
         )
         .into();
@@ -355,7 +356,7 @@ mod tests {
     fn damage_line_outside_viewport() {
         // A small window with a large cell size can leave a damaged line below
         // what fits in the viewport. Its rect sits off the top of the screen.
-        let size_info: SizeInfo<u32> = SizeInfo::new(100., 100., 10., 40., 0., 0., true).into();
+        let size_info: SizeInfo<u32> = SizeInfo::new(100., 100., 10., 40., 0., 0., 0., true).into();
 
         // Line 2 wants y = 100 - 3 * 40, which is negative.
         let damage = [LineDamageBounds::new(2, 0, 0)];
@@ -373,7 +374,7 @@ mod tests {
         let y = 40;
         let height = 5;
         let width = 10;
-        let size_info = SizeInfo::new(viewport_height, viewport_height, 5., 5., 0., 0., true);
+        let size_info = SizeInfo::new(viewport_height, viewport_height, 5., 5., 0., 0., 0., true);
         frame_damage.add_viewport_rect(&size_info, x, y, width, height);
         assert_eq!(frame_damage.rects[0], Rect {
             x,

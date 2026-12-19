@@ -146,7 +146,7 @@ impl RenderLine {
 
         RenderRect::new(
             start_x + size.padding_x(),
-            y + size.padding_y(),
+            y + size.padding_top(),
             width,
             thickness,
             color,
@@ -465,7 +465,7 @@ impl RectShaderProgram {
         let position = (0.5 * metrics.descent).abs();
         let underline_position = metrics.descent.abs() - metrics.underline_position.abs();
 
-        let viewport_height = size_info.height() - size_info.padding_y();
+        let viewport_height = size_info.height() - size_info.padding_top();
         let padding_y = viewport_height
             - (viewport_height / size_info.cell_height()).floor() * size_info.cell_height();
 

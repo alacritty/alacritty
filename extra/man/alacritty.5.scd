@@ -101,10 +101,11 @@ This section documents the *[window]* table of the configuration file.
 
 	Default: _"None"_
 
-*padding* = { x = _<integer>_, y = _<integer>_ }
+*padding* = { x = _<integer>_, y = _<integer>_, top = _<integer>_, bottom = _<integer>_ }
 
-	Blank space added around the window in pixels. This padding is scaled
-	by DPI and the specified value is always added at both opposing sides.
+	Blank space added around the window in pixels. This padding is
+	scaled by DPI. The x and y values set the horizontal and vertical
+	padding. Top and bottom, when specified, override y for their respective sides.
 
 	Default: { x = _0_, y = _0_ }
 
@@ -209,7 +210,7 @@ This section documents the *[window]* table of the configuration file.
 
 Example:
 	*[window]*++
-padding = { x = _3_, y = _3_ }++
+padding = { x = _3_, top = _30_, bottom = _5_ }++
 dynamic_padding = _true_++
 opacity = _0.9_
 
