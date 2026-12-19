@@ -16,6 +16,15 @@ use crate::config::ui_config::{Delta, Percentage};
 /// Default Alacritty name, used for window title and class.
 pub const DEFAULT_NAME: &str = "Alacritty";
 
+/// Window pixel padding.
+#[derive(ConfigDeserialize, Serialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Padding {
+    pub x: u16,
+    pub y: u16,
+    pub top: Option<u16>,
+    pub bottom: Option<u16>,
+}
+
 #[derive(ConfigDeserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct WindowConfig {
     /// Initial position.
@@ -55,7 +64,7 @@ pub struct WindowConfig {
     pub resize_increments: bool,
 
     /// Pixel padding.
-    padding: Delta<u16>,
+    padding: Padding,
 
     /// Initial dimensions.
     dimensions: Dimensions,
@@ -120,10 +129,13 @@ impl WindowConfig {
     }
 
     #[inline]
-    pub fn padding(&self, scale_factor: f32) -> (f32, f32) {
+    pub fn padding(&self, scale_factor: f32) -> (f32, f32, f32) {
         let padding_x = (f32::from(self.padding.x) * scale_factor).floor();
-        let padding_y = (f32::from(self.padding.y) * scale_factor).floor();
-        (padding_x, padding_y)
+        let padding_top =
+            (f32::from(self.padding.top.unwrap_or(self.padding.y)) * scale_factor).floor();
+        let padding_bottom =
+            (f32::from(self.padding.bottom.unwrap_or(self.padding.y)) * scale_factor).floor();
+        (padding_x, padding_top, padding_bottom)
     }
 
     #[inline]

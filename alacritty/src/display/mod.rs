@@ -158,8 +158,11 @@ pub struct SizeInfo<T = f32> {
     /// Horizontal window padding.
     padding_x: T,
 
-    /// Vertical window padding.
-    padding_y: T,
+    /// Top window padding.
+    padding_top: T,
+
+    /// Bottom window padding.
+    padding_bottom: T,
 
     /// Number of lines in the viewport.
     screen_lines: usize,
@@ -176,7 +179,8 @@ impl From<SizeInfo<f32>> for SizeInfo<u32> {
             cell_width: size_info.cell_width as u32,
             cell_height: size_info.cell_height as u32,
             padding_x: size_info.padding_x as u32,
-            padding_y: size_info.padding_y as u32,
+            padding_top: size_info.padding_top as u32,
+            padding_bottom: size_info.padding_bottom as u32,
             screen_lines: size_info.screen_lines,
             columns: size_info.columns,
         }
@@ -221,8 +225,13 @@ impl<T: Clone + Copy> SizeInfo<T> {
     }
 
     #[inline]
-    pub fn padding_y(&self) -> T {
-        self.padding_y
+    pub fn padding_top(&self) -> T {
+        self.padding_top
+    }
+
+    #[inline]
+    pub fn padding_bottom(&self) -> T {
+        self.padding_bottom
     }
 }
 
@@ -234,15 +243,18 @@ impl SizeInfo<f32> {
         cell_width: f32,
         cell_height: f32,
         mut padding_x: f32,
-        mut padding_y: f32,
+        mut padding_top: f32,
+        mut padding_bottom: f32,
         dynamic_padding: bool,
     ) -> SizeInfo {
         if dynamic_padding {
             padding_x = Self::dynamic_padding(padding_x.floor(), width, cell_width);
-            padding_y = Self::dynamic_padding(padding_y.floor(), height, cell_height);
+            let extra_y = (height - padding_top.floor() - padding_bottom.floor()) % cell_height;
+            padding_top = padding_top.floor() + extra_y / 2.;
+            padding_bottom = padding_bottom.floor() + extra_y / 2.;
         }
 
-        let lines = (height - 2. * padding_y) / cell_height;
+        let lines = (height - padding_top - padding_bottom) / cell_height;
         let screen_lines = cmp::max(lines as usize, MIN_SCREEN_LINES);
 
         let columns = (width - 2. * padding_x) / cell_width;
@@ -254,7 +266,8 @@ impl SizeInfo<f32> {
             cell_width,
             cell_height,
             padding_x: padding_x.floor(),
-            padding_y: padding_y.floor(),
+            padding_top: padding_top.floor(),
+            padding_bottom: padding_bottom.floor(),
             screen_lines,
             columns,
         }
@@ -272,8 +285,8 @@ impl SizeInfo<f32> {
     pub fn contains_point(&self, x: usize, y: usize) -> bool {
         x <= (self.padding_x + self.columns as f32 * self.cell_width) as usize
             && x > self.padding_x as usize
-            && y <= (self.padding_y + self.screen_lines as f32 * self.cell_height) as usize
-            && y > self.padding_y as usize
+            && y <= (self.padding_top + self.screen_lines as f32 * self.cell_height) as usize
+            && y > self.padding_top as usize
     }
 
     /// Calculate padding to spread it evenly around the terminal content.
@@ -455,11 +468,17 @@ impl Display {
             cell_height,
             padding.0,
             padding.1,
+            padding.2,
             config.window.dynamic_padding && config.window.dimensions().is_none(),
         );
 
         info!("Cell size: {cell_width} x {cell_height}");
-        info!("Padding: {} x {}", size_info.padding_x(), size_info.padding_y());
+        info!(
+            "Padding: {} x ({}, {})",
+            size_info.padding_x(),
+            size_info.padding_top(),
+            size_info.padding_bottom()
+        );
         info!("Width: {}, Height: {}", size_info.width(), size_info.height());
 
         // Update OpenGL projection.
@@ -696,6 +715,7 @@ impl Display {
             cell_height,
             padding.0,
             padding.1,
+            padding.2,
             config.window.dynamic_padding,
         );
 
@@ -763,7 +783,12 @@ impl Display {
 
         self.renderer.resize(&self.size_info);
 
-        info!("Padding: {} x {}", self.size_info.padding_x(), self.size_info.padding_y());
+        info!(
+            "Padding: {} x ({}, {})",
+            self.size_info.padding_x(),
+            self.size_info.padding_top(),
+            self.size_info.padding_bottom()
+        );
         info!("Width: {}, Height: {}", self.size_info.width(), self.size_info.height());
     }
 
@@ -967,7 +992,7 @@ impl Display {
 
             // Create a new rectangle for the background.
             let start_line = size_info.screen_lines() + search_offset;
-            let y = size_info.cell_height().mul_add(start_line as f32, size_info.padding_y());
+            let y = size_info.cell_height().mul_add(start_line as f32, size_info.padding_top());
 
             let bg = match message.ty() {
                 MessageType::Error => config.colors.normal.red,
@@ -1628,7 +1653,7 @@ fn window_size(
     let grid_height = cell_height * dimensions.lines.max(MIN_SCREEN_LINES) as f32;
 
     let width = (padding.0).mul_add(2., grid_width).floor();
-    let height = (padding.1).mul_add(2., grid_height).floor();
+    let height = (padding.1 + padding.2 + grid_height).floor();
 
     PhysicalSize::new(width as u32, height as u32)
 }
