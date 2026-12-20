@@ -28,6 +28,7 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 - Unbounded Kitty keyboard mode stack size
 - Keyboard and mouse bindings missing from `alacritty msg get-config` output
 - Crash when scrolling in region while looking at scrollback
+- Freezing when searching partially truncated fullwidth characters
 
 ## 0.17.0
 
