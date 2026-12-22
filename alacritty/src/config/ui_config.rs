@@ -271,10 +271,7 @@ impl Default for Hints {
         #[cfg(target_os = "macos")]
         let action = HintAction::Command(Program::Just(String::from("open")));
         #[cfg(windows)]
-        let action = HintAction::Command(Program::WithArgs {
-            program: String::from("cmd"),
-            args: vec!["/c".to_string(), "start".to_string(), "".to_string()],
-        });
+        let action = HintAction::Action(HintInternalAction::Copy);
 
         Self {
             enabled: vec![Rc::new(Hint {

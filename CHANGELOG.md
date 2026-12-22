@@ -19,6 +19,10 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 
 - macOS window menu and associated key bindings
 
+### Changed
+
+- Windows now copies URLs on click, instead of opening them
+
 ### Fixed
 
 - Spurious "Failed to set new owner of XCB selection" warnings on X11

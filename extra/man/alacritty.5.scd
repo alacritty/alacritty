@@ -735,7 +735,7 @@ _action_ or a _command_.
 		*[[hints.enabled]]*++
 command         = _"xdg-open"_ # On Linux/BSD++
 # command       = _"open"_ # On macOS++
-# command       = { program = _"cmd"_, args = [ _"/c"_, _"start"_, _""_ ] } # On Windows++
+# action        = _"Copy"_ # On Windows++
 hyperlinks      = _true_++
 post_processing = _true_++
 persist         = _false_++
