@@ -77,6 +77,9 @@ impl WindowContext {
         config: Rc<UiConfig>,
         mut options: WindowOptions,
     ) -> Result<Self, Box<dyn Error>> {
+        let mut config_overrides = options.config_overrides();
+        let config = config_overrides.override_config_rc(config);
+
         let raw_display_handle = event_loop.display_handle().unwrap().as_raw();
 
         let mut identity = config.window.identity.clone();
@@ -115,7 +118,9 @@ impl WindowContext {
 
         let display = Display::new(window, gl_context, &config, false)?;
 
-        Self::new(display, config, options, proxy)
+        let mut window_context = Self::new(display, config, options, proxy)?;
+        window_context.window_config = config_overrides;
+        Ok(window_context)
     }
 
     /// Create additional context with the graphics platform other windows are using.
