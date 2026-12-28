@@ -106,7 +106,7 @@ pub enum Scroll {
 ///                        columns
 /// ```
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct Grid<T> {
     /// Current cursor for writing data.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -135,6 +135,60 @@ pub struct Grid<T> {
 
     /// Maximum number of lines in history.
     max_scroll_limit: usize,
+}
+
+#[cfg(feature = "serde")]
+impl<'de, T> Deserialize<'de> for Grid<T>
+where
+    T: Deserialize<'de> + Default,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct GridSerde<T> {
+            raw: Storage<T>,
+            columns: usize,
+            lines: usize,
+            display_offset: usize,
+            max_scroll_limit: usize,
+        }
+
+        let GridSerde { raw, columns, lines, display_offset, max_scroll_limit } =
+            GridSerde::<T>::deserialize(deserializer)?;
+
+        if raw.visible_lines() != lines {
+            return Err(serde::de::Error::custom(
+                "grid lines do not match the storage's visible lines",
+            ));
+        }
+
+        let history_size = raw
+            .len()
+            .checked_sub(lines)
+            .ok_or_else(|| serde::de::Error::custom("grid lines exceed the storage length"))?;
+
+        if history_size > max_scroll_limit {
+            return Err(serde::de::Error::custom(
+                "grid history size exceeds the maximum scroll limit",
+            ));
+        }
+
+        if display_offset > history_size {
+            return Err(serde::de::Error::custom("grid display offset exceeds the history size"));
+        }
+
+        Ok(Self {
+            cursor: Cursor::default(),
+            saved_cursor: Cursor::default(),
+            raw,
+            columns,
+            lines,
+            display_offset,
+            max_scroll_limit,
+        })
+    }
 }
 
 impl<T: GridCell + Default + PartialEq> Grid<T> {

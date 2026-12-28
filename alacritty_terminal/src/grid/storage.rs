@@ -29,7 +29,7 @@ const MAX_CACHE_SIZE: usize = 1_000;
 /// [`Deref`]: std::ops::Deref
 /// [`zero`]: #structfield.zero
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct Storage<T> {
     inner: Vec<Row<T>>,
 
@@ -50,6 +50,50 @@ pub struct Storage<T> {
     /// As long as `len` is bigger than `inner`, it is also possible to grow the scrollback buffer
     /// without any additional insertions.
     len: usize,
+}
+
+#[cfg(feature = "serde")]
+impl<'de, T> Deserialize<'de> for Storage<T>
+where
+    T: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct StorageSerde<T> {
+            inner: Vec<Row<T>>,
+            zero: usize,
+            visible_lines: usize,
+            len: usize,
+        }
+
+        let StorageSerde { inner, zero, visible_lines, len } =
+            StorageSerde::<T>::deserialize(deserializer)?;
+
+        if len > inner.len() {
+            return Err(serde::de::Error::custom("storage length exceeds the inner buffer length"));
+        }
+
+        if visible_lines > len {
+            return Err(serde::de::Error::custom(
+                "storage visible lines exceed the storage length",
+            ));
+        }
+
+        if inner.is_empty() {
+            if zero != 0 || len != 0 || visible_lines != 0 {
+                return Err(serde::de::Error::custom(
+                    "empty storage must have zero length and visible lines",
+                ));
+            }
+        } else if zero >= inner.len() {
+            return Err(serde::de::Error::custom("storage zero offset is out of bounds"));
+        }
+
+        Ok(Self { inner, zero, visible_lines, len })
+    }
 }
 
 impl<T: PartialEq> PartialEq for Storage<T> {
@@ -140,6 +184,12 @@ impl<T> Storage<T> {
     #[inline]
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    #[inline]
+    #[cfg(feature = "serde")]
+    pub(super) fn visible_lines(&self) -> usize {
+        self.visible_lines
     }
 
     /// Swap implementation for Row<T>.
@@ -759,6 +809,36 @@ mod tests {
         storage.rotate(2);
 
         assert!(storage.zero < storage.inner.len());
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn deserialize_rejects_invalid_storage_invariants() {
+        let invalid = [
+            // `len` exceeds the backing buffer.
+            r#"{"inner":[],"zero":0,"visible_lines":0,"len":1}"#,
+            // `zero` is outside the backing buffer.
+            r#"{"inner":[{"inner":["a"],"occ":0}],"zero":1,"visible_lines":1,"len":1}"#,
+            // More visible lines than active lines.
+            r#"{"inner":[{"inner":["a"],"occ":0}],"zero":0,"visible_lines":2,"len":1}"#,
+            // Empty storage with non-zero metadata.
+            r#"{"inner":[],"zero":1,"visible_lines":0,"len":0}"#,
+            r#"{"inner":[],"zero":0,"visible_lines":1,"len":0}"#,
+            r#"{"inner":[],"zero":0,"visible_lines":0,"len":1}"#,
+        ];
+
+        for json in invalid {
+            assert!(
+                serde_json::from_str::<Storage<char>>(json).is_err(),
+                "expected invalid storage to be rejected: {json}"
+            );
+        }
+
+        let valid = r#"{"inner":[{"inner":["a"],"occ":0}],"zero":0,"visible_lines":1,"len":1}"#;
+        assert_eq!(
+            serde_json::from_str::<Storage<char>>(valid).expect("valid storage"),
+            Storage { inner: vec![filled_row('a')], zero: 0, visible_lines: 1, len: 1 }
+        );
     }
 
     fn filled_row(content: char) -> Row<char> {

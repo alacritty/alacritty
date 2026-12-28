@@ -367,6 +367,35 @@ fn accurate_size_hint() {
     size_hint_matches_count(grid.display_iter());
 }
 
+#[test]
+#[cfg(feature = "serde")]
+fn deserialize_rejects_invalid_grid_invariants() {
+    let invalid = [
+        // Repro from https://github.com/alacritty/alacritty/issues/9142.
+        r#"{"raw":{"inner":[],"zero":0,"visible_lines":10,"len":100},"columns":1,"lines":10,"display_offset":0,"max_scroll_limit":0}"#,
+        // `lines` does not match the storage's visible lines.
+        r#"{"raw":{"inner":[{"inner":[0],"occ":0}],"zero":0,"visible_lines":1,"len":1},"columns":1,"lines":2,"display_offset":0,"max_scroll_limit":0}"#,
+        // History exceeds `max_scroll_limit`.
+        r#"{"raw":{"inner":[{"inner":[0],"occ":0},{"inner":[0],"occ":0}],"zero":0,"visible_lines":1,"len":2},"columns":1,"lines":1,"display_offset":0,"max_scroll_limit":0}"#,
+        // `display_offset` exceeds the history size.
+        r#"{"raw":{"inner":[{"inner":[0],"occ":0},{"inner":[0],"occ":0}],"zero":0,"visible_lines":1,"len":2},"columns":1,"lines":1,"display_offset":2,"max_scroll_limit":1}"#,
+    ];
+
+    for json in invalid {
+        assert!(
+            serde_json::from_str::<Grid<usize>>(json).is_err(),
+            "expected invalid grid to be rejected: {json}"
+        );
+    }
+
+    assert!(serde_json::from_str::<Grid<Cell>>(invalid[0]).is_err());
+
+    let valid = r#"{"raw":{"inner":[{"inner":[0],"occ":0},{"inner":[0],"occ":0}],"zero":0,"visible_lines":1,"len":2},"columns":1,"lines":1,"display_offset":1,"max_scroll_limit":1}"#;
+    let grid = serde_json::from_str::<Grid<usize>>(valid).expect("valid grid");
+    assert_eq!(grid.display_offset(), 1);
+    assert_eq!(grid.history_size(), 1);
+}
+
 fn size_hint_matches_count<T>(iter: impl Iterator<Item = T>) {
     let iterator = iter.into_iter();
     let (lower, upper) = iterator.size_hint();
