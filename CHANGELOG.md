@@ -29,7 +29,7 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 - Keyboard and mouse bindings missing from `alacritty msg get-config` output
 - Crash when scrolling in region while looking at scrollback
 - Freezing when searching partially truncated fullwidth characters
-- First daemon mode window ignoring config overrides passed through `alacritty msg create-window --option`
+- First daemon mode window ignoring CLI config overrides
 
 ## 0.17.0
 
