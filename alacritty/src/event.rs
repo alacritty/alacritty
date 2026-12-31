@@ -155,11 +155,13 @@ impl Processor {
         event_loop: &ActiveEventLoop,
         window_options: WindowOptions,
     ) -> Result<(), Box<dyn Error>> {
+        let (config, config_overrides) = self.window_config(&window_options);
         let window_context = WindowContext::initial(
             event_loop,
             self.proxy.clone(),
-            self.config.clone(),
+            config,
             window_options,
+            config_overrides,
         )?;
 
         self.gl_config = Some(window_context.display.gl_context().config());
@@ -177,11 +179,7 @@ impl Processor {
         let gl_config = self.gl_config.as_ref().unwrap();
 
         // Override config with CLI/IPC options.
-        let mut config_overrides = options.config_overrides();
-        #[cfg(unix)]
-        config_overrides.extend_from_slice(&self.global_ipc_options);
-        let mut config = self.config.clone();
-        config = config_overrides.override_config_rc(config);
+        let (config, config_overrides) = self.window_config(&options);
 
         let window_context = WindowContext::additional(
             gl_config,
@@ -194,6 +192,17 @@ impl Processor {
 
         self.windows.insert(window_context.id(), window_context);
         Ok(())
+    }
+
+    /// Get config and overrides for a new window.
+    fn window_config(&self, options: &WindowOptions) -> (Rc<UiConfig>, ParsedOptions) {
+        // Override config with CLI/IPC options
+        let mut config_overrides = options.config_overrides();
+        #[cfg(unix)]
+        config_overrides.extend_from_slice(&self.global_ipc_options);
+        let config = config_overrides.override_config_rc(self.config.clone());
+
+        (config, config_overrides)
     }
 
     /// Run the event loop.
