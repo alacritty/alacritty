@@ -74,7 +74,8 @@ impl ChildExitWatcher {
 
         let sender_ptr = Box::into_raw(sender_ref);
         // SAFETY: `wait_handle` is a valid out-pointer, `child_handle` is a valid waitable handle,
-        // and `WT_EXECUTEONLYONCE` ensures `child_exit_callback` consumes `sender_ptr` at most once.
+        // and `WT_EXECUTEONLYONCE` ensures `child_exit_callback` consumes `sender_ptr` at most
+        // once.
         let success = unsafe {
             RegisterWaitForSingleObject(
                 &mut wait_handle,

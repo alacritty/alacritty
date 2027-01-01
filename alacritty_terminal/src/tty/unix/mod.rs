@@ -106,7 +106,8 @@ fn get_pw_entry(buf: &mut [i8; 1024]) -> Result<Passwd<'_>, IoError> {
         if ptr.is_null() {
             return Err(IoError::new(ErrorKind::InvalidData, "null passwd field"));
         }
-        // SAFETY: `ptr` was checked non-null and points into the NUL-terminated `getpwuid_r` buffer.
+        // SAFETY: `ptr` was checked non-null and points into the NUL-terminated `getpwuid_r`
+        // buffer.
         unsafe { CStr::from_ptr(ptr) }
             .to_str()
             .map_err(|_| IoError::new(ErrorKind::InvalidData, "non-UTF-8 passwd field"))

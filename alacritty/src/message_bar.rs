@@ -58,15 +58,15 @@ impl Message {
                 let is_whitespace = c.is_whitespace();
 
                 // Attempt to wrap on word boundaries.
-                let new_line =
-                    if let Some(index) = line.rfind(char::is_whitespace).filter(|_| !is_whitespace)
-                    {
-                        let split = line.split_off(index + 1);
-                        line.pop();
-                        split
-                    } else {
-                        String::default()
-                    };
+                let new_line = if let Some(index) =
+                    line.rfind(char::is_whitespace).filter(|_| !is_whitespace)
+                {
+                    let split = line.split_off(index + 1);
+                    line.pop();
+                    split
+                } else {
+                    String::default()
+                };
 
                 lines.push(Self::pad_text(line, num_cols));
                 line = new_line;

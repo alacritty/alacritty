@@ -121,7 +121,8 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
     let (conout, conout_pty_handle) = miow::pipe::anonymous(0)?;
     let (conin_pty_handle, conin) = miow::pipe::anonymous(0)?;
 
-    // SAFETY: Pipe handles are valid and transferred to ConPTY; `&mut pty_handle` is a valid out-ptr.
+    // SAFETY: Pipe handles are valid and transferred to ConPTY; `&mut pty_handle` is a valid
+    // out-ptr.
     let result = unsafe {
         (api.create)(
             window_size.into(),

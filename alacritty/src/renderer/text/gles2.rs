@@ -500,7 +500,8 @@ impl TextShaderProgram {
     }
 
     fn set_rendering_pass(&self, rendering_pass: RenderingPass) {
-        // SAFETY: `self.program` is bound via `gl::UseProgram` and `u_rendering_pass` belongs to it.
+        // SAFETY: `self.program` is bound via `gl::UseProgram` and `u_rendering_pass` belongs to
+        // it.
         unsafe { gl::Uniform1i(self.u_rendering_pass, rendering_pass as i32) }
     }
 }
