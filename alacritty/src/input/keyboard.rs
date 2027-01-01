@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use winit::event::{ElementState, KeyEvent};
 #[cfg(target_os = "macos")]
@@ -349,10 +350,10 @@ fn build_sequence(key: KeyEvent, mods: ModifiersState, mode: TermMode) -> Vec<u8
     if let Some(text) = associated_text {
         let mut codepoints = text.chars().map(u32::from);
         if let Some(codepoint) = codepoints.next() {
-            payload.push_str(&format!(";{codepoint}"));
+            let _ = write!(payload, ";{codepoint}");
         }
         for codepoint in codepoints {
-            payload.push_str(&format!(":{codepoint}"));
+            let _ = write!(payload, ":{codepoint}");
         }
     }
 
@@ -713,6 +714,26 @@ impl From<ModifiersState> for SequenceModifiers {
 fn is_control_character(text: &str) -> bool {
     // 0x7f (DEL) is included here since it has a dedicated control code (`^?`) which generally
     // does not match the reported text (`^H`), despite not technically being part of C0 or C1.
-    let codepoint = text.bytes().next().unwrap();
-    text.len() == 1 && (codepoint < 0x20 || (0x7f..=0x9f).contains(&codepoint))
+    let mut chars = text.chars();
+    matches!((chars.next(), chars.next()), (Some(ch), None) if ch.is_control())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_control_character_handles_empty_and_boundaries() {
+        assert!(!is_control_character(""));
+        assert!(is_control_character("\x00"));
+        assert!(is_control_character("\x1f"));
+        assert!(!is_control_character(" "));
+        assert!(!is_control_character("~"));
+        assert!(is_control_character("\x7f"));
+        assert!(is_control_character("\u{0080}"));
+        assert!(is_control_character("\u{009f}"));
+        assert!(!is_control_character("\u{00a0}"));
+        assert!(!is_control_character("ab"));
+        assert!(!is_control_character("\x00a"));
+    }
 }

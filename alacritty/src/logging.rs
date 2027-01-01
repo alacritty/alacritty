@@ -4,6 +4,7 @@
 //! startup. All logging messages are written to stdout, given that their
 //! log-level is sufficient for the level configured in `cli::Options`.
 
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, LineWriter, Stdout, Write};
 use std::path::PathBuf;
@@ -172,8 +173,7 @@ fn create_log_message(record: &log::Record<'_>, target: &str, start: Instant) ->
     // Push lines with added extra padding on the next line, which is trimmed later.
     let lines = record.args().to_string();
     for line in lines.split('\n') {
-        let line = format!("{}\n{:width$}", line, "", width = alignment);
-        message.push_str(&line);
+        let _ = write!(message, "{line}\n{:width$}", "", width = alignment);
     }
 
     // Drop extra trailing alignment.
@@ -200,7 +200,8 @@ impl OnDemandLogFile {
         let mut path = env::temp_dir();
         path.push(format!("Alacritty-{}.log", process::id()));
 
-        // Set log path as an environment variable.
+        // SAFETY: `OnDemandLogFile::new` is called during single-threaded startup logging init
+        // before spawning worker threads that concurrently read process environment variables.
         unsafe { env::set_var(ALACRITTY_LOG_ENV, path.as_os_str()) };
 
         OnDemandLogFile { path, file: None, created: Arc::new(AtomicBool::new(false)) }

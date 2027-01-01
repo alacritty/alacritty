@@ -412,7 +412,7 @@ impl Display {
         let rasterizer = Rasterizer::new()?;
 
         let font_size = config.font.size().scale(scale_factor);
-        debug!("Loading \"{}\" font", &config.font.normal().family);
+        debug!("Loading \"{}\" font", config.font.normal().family);
         let font = config.font.clone().with_size(font_size);
         let mut glyph_cache = GlyphCache::new(rasterizer, &font)?;
 
@@ -579,7 +579,8 @@ impl Display {
         let context = platform::create_gl_context(&gl_display, &gl_config, raw_window_handle)
             .expect("failed to recreate context.");
 
-        // Drop the old context and renderer.
+        // SAFETY: `self.renderer` and `self.context` are immediately overwritten below before any
+        // further access or `Display::drop`, so neither `ManuallyDrop` field is dropped twice.
         unsafe {
             ManuallyDrop::drop(&mut self.renderer);
             ManuallyDrop::drop(&mut self.context);
@@ -1463,6 +1464,8 @@ impl Drop for Display {
         // Switch OpenGL context before dropping, otherwise objects (like programs) from other
         // contexts might be deleted when dropping renderer.
         self.make_current();
+        // SAFETY: `Display::drop` runs once and makes the context current first; dropping
+        // `renderer`, `context`, and `surface` in order prevents double-drop and dangling GL state.
         unsafe {
             ManuallyDrop::drop(&mut self.renderer);
             ManuallyDrop::drop(&mut self.context);

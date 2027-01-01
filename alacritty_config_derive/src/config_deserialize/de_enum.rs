@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -12,6 +14,7 @@ pub fn derive_deserialize(ident: Ident, generics: Generics, data_enum: DataEnum)
     // Create match arm streams and get a list with all available values.
     let mut match_arms_stream = TokenStream2::new();
     let mut available_values = String::from("one of ");
+    let mut variant_buf = String::new();
     for variant in data_enum.variants.iter().filter(|variant| {
         // Skip deserialization for `#[config(skip)]` fields.
         variant.attrs.iter().all(|attr| {
@@ -22,10 +25,11 @@ pub fn derive_deserialize(ident: Ident, generics: Generics, data_enum: DataEnum)
         })
     }) {
         let variant_ident = &variant.ident;
-        let variant_str = variant_ident.to_string();
-        available_values = format!("{available_values}`{variant_str}`, ");
+        variant_buf.clear();
+        let _ = write!(variant_buf, "{variant_ident}");
+        let _ = write!(available_values, "`{variant_buf}`, ");
 
-        let literal = variant_str.to_lowercase();
+        let literal = variant_buf.to_lowercase();
 
         match_arms_stream.extend(quote! {
             #literal => Ok(#ident :: #variant_ident),

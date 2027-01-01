@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -151,9 +153,10 @@ fn field_deserializer(field_streams: &mut FieldStreams, field: &Field) -> Result
             },
             "deprecated" | "removed" => {
                 // Construct deprecation/removal message with optional attribute override.
-                let mut message = format!("Config warning: {} has been {}", literal, parsed.ident);
+                let mut message = String::new();
+                let _ = write!(message, "Config warning: {literal} has been {}", parsed.ident);
                 if let Some(warning) = parsed.param {
-                    message = format!("{}; {}", message, warning.value());
+                    let _ = write!(message, "; {}", warning.value());
                 }
                 message.push_str("\nUse `alacritty migrate` to automatically resolve it");
 

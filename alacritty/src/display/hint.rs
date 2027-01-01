@@ -123,7 +123,7 @@ impl HintState {
             if label.len() >= keys_len && label[..keys_len] == self.keys[..] {
                 self.labels[i] = label.split_off(keys_len);
             } else {
-                self.labels[i] = Vec::new();
+                self.labels[i].clear();
             }
         }
     }
