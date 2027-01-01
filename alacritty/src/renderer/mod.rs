@@ -97,6 +97,8 @@ fn gl_get_string(
     string_id: gl::types::GLenum,
     description: &str,
 ) -> Result<Cow<'static, str>, Error> {
+    // SAFETY: Caller has an active OpenGL context; `gl::GetString` returns either null or a
+    // static NUL-terminated string valid for the lifetime of the context.
     unsafe {
         let string_ptr = gl::GetString(string_id);
         match gl::GetError() {
@@ -164,6 +166,8 @@ impl Renderer {
         // Enable debug logging for OpenGL as well.
         if log::max_level() >= LevelFilter::Debug && GlExtensions::contains("GL_KHR_debug") {
             debug!("Enabled debug logging for OpenGL");
+            // SAFETY: `GL_KHR_debug` is supported on the active context and `gl_debug_log` has
+            // the required `extern "system"` ABI with no user-data pointer dereference.
             unsafe {
                 gl::Enable(gl::DEBUG_OUTPUT);
                 gl::Enable(gl::DEBUG_OUTPUT_SYNCHRONOUS);
@@ -245,7 +249,8 @@ impl Renderer {
             return;
         }
 
-        // Prepare rect rendering state.
+        // SAFETY: OpenGL context is current on this thread; viewport and blend state calls
+        // operate only on GL context state without raw pointer dereferences.
         unsafe {
             // Remove padding from viewport.
             gl::Viewport(0, 0, size_info.width() as i32, size_info.height() as i32);
@@ -254,7 +259,7 @@ impl Renderer {
 
         self.rect_renderer.draw(size_info, metrics, rects);
 
-        // Activate regular state again.
+        // SAFETY: OpenGL context remains current; restoring blend mode and viewport.
         unsafe {
             // Reset blending strategy.
             gl::BlendFunc(gl::SRC1_COLOR, gl::ONE_MINUS_SRC1_COLOR);
@@ -266,6 +271,7 @@ impl Renderer {
 
     /// Fill the window with `color` and `alpha`.
     pub fn clear(&self, color: Rgb, alpha: f32) {
+        // SAFETY: OpenGL context is current on this thread; `ClearColor`/`Clear` take value args.
         unsafe {
             gl::ClearColor(
                 (f32::from(color.r) / 255.0).min(1.0) * alpha,
@@ -284,6 +290,7 @@ impl Renderer {
             return false;
         }
 
+        // SAFETY: `self.robustness` guarantees `GL_KHR_robustness` is loaded on the active context.
         let status = unsafe { gl::GetGraphicsResetStatus() };
         if status == gl::NO_ERROR {
             false
@@ -304,6 +311,7 @@ impl Renderer {
     fn supports_robustness() -> bool {
         let mut notification_strategy = 0;
         if GlExtensions::contains("GL_KHR_robustness") {
+            // SAFETY: `GL_KHR_robustness` is present and `&mut notification_strategy` is valid.
             unsafe {
                 gl::GetIntegerv(gl::RESET_NOTIFICATION_STRATEGY_KHR, &mut notification_strategy);
             }
@@ -321,6 +329,7 @@ impl Renderer {
     }
 
     pub fn finish(&self) {
+        // SAFETY: OpenGL context is current on this thread; `gl::Finish` takes no pointers.
         unsafe {
             gl::Finish();
         }
@@ -329,6 +338,7 @@ impl Renderer {
     /// Set the viewport for cell rendering.
     #[inline]
     pub fn set_viewport(&self, size: &SizeInfo) {
+        // SAFETY: OpenGL context is current on this thread; `gl::Viewport` takes integer coords.
         unsafe {
             gl::Viewport(
                 size.padding_x() as i32,
@@ -363,6 +373,8 @@ impl GlExtensions {
 
     /// Load available OpenGL extensions.
     fn load_extensions() -> HashSet<&'static str, RandomState> {
+        // SAFETY: Called with an active OpenGL context; `gl::GetString`/`gl::GetStringi` return
+        // either null (checked below) or static NUL-terminated GL extension strings.
         unsafe {
             let extensions = gl::GetString(gl::EXTENSIONS);
 
@@ -370,10 +382,14 @@ impl GlExtensions {
                 let mut extensions_number = 0;
                 gl::GetIntegerv(gl::NUM_EXTENSIONS, &mut extensions_number);
 
-                (0..extensions_number as gl::types::GLuint)
-                    .flat_map(|i| {
-                        let extension = CStr::from_ptr(gl::GetStringi(gl::EXTENSIONS, i) as *mut _);
-                        extension.to_str()
+                let count = gl::types::GLuint::try_from(extensions_number).unwrap_or(0);
+                (0..count)
+                    .filter_map(|i| {
+                        let ptr = gl::GetStringi(gl::EXTENSIONS, i);
+                        if ptr.is_null() {
+                            return None;
+                        }
+                        CStr::from_ptr(ptr.cast()).to_str().ok()
                     })
                     .collect()
             } else {
@@ -395,6 +411,10 @@ extern "system" fn gl_debug_log(
     msg: *const gl::types::GLchar,
     _: *mut std::os::raw::c_void,
 ) {
+    if msg.is_null() {
+        return;
+    }
+    // SAFETY: OpenGL `KHR_debug` passes a NUL-terminated string when `msg` is non-null.
     let msg = unsafe { CStr::from_ptr(msg).to_string_lossy() };
     debug!("[gl_render] {msg}");
 }

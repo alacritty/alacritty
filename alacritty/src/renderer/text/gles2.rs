@@ -69,6 +69,9 @@ impl Gles2Renderer {
             vertex_indices.push(index + 3);
         }
 
+        // SAFETY: OpenGL context is current; `vertex_indices` is initialized over `0..len`,
+        // `vbo` allocates `BATCH_MAX * size_of::<TextVertex>()` bytes, and `add_attr!` offsets
+        // match `#[repr(C)] TextVertex`.
         unsafe {
             gl::Enable(gl::BLEND);
 
@@ -83,7 +86,7 @@ impl Gles2Renderer {
             gl::BindBuffer(gl::ELEMENT_ARRAY_BUFFER, ebo);
             gl::BufferData(
                 gl::ELEMENT_ARRAY_BUFFER,
-                (vertex_indices.capacity() * size_of::<u16>()) as isize,
+                (vertex_indices.len() * size_of::<u16>()) as isize,
                 vertex_indices.as_ptr() as *const _,
                 gl::STATIC_DRAW,
             );
@@ -160,6 +163,7 @@ impl Gles2Renderer {
 
 impl Drop for Gles2Renderer {
     fn drop(&mut self) {
+        // SAFETY: `Display::drop` makes the GL context current before dropping `Gles2Renderer`.
         unsafe {
             gl::DeleteBuffers(1, &self.vbo);
             gl::DeleteBuffers(1, &self.ebo);
@@ -181,6 +185,7 @@ impl<'a> TextRenderer<'a> for Gles2Renderer {
     where
         F: FnOnce(Self::RenderApi) -> T,
     {
+        // SAFETY: OpenGL context is current and `program`, `vao`, `ebo`, `vbo` are owned handles.
         unsafe {
             gl::UseProgram(self.program.id());
             gl::BindVertexArray(self.vao);
@@ -198,6 +203,7 @@ impl<'a> TextRenderer<'a> for Gles2Renderer {
             dual_source_blending: self.dual_source_blending,
         });
 
+        // SAFETY: OpenGL context remains current; unbinding VBO/EBO/VAO and shader program.
         unsafe {
             gl::BindBuffer(gl::ELEMENT_ARRAY_BUFFER, 0);
             gl::BindBuffer(gl::ARRAY_BUFFER, 0);
@@ -370,6 +376,8 @@ impl TextRenderApi<Batch> for RenderApi<'_> {
     }
 
     fn render_batch(&mut self) {
+        // SAFETY: `self.batch.len() <= BATCH_MAX`, so `self.batch.size()` fits inside the VBO
+        // allocated in `Gles2Renderer::new`, and `vertices` is a contiguous `#[repr(C)]` slice.
         unsafe {
             gl::BufferSubData(
                 gl::ARRAY_BUFFER,
@@ -380,12 +388,15 @@ impl TextRenderApi<Batch> for RenderApi<'_> {
         }
 
         if *self.active_tex != self.batch.tex() {
+            // SAFETY: `self.batch.tex()` is a live atlas texture handle on the active GL context.
             unsafe {
                 gl::BindTexture(gl::TEXTURE_2D, self.batch.tex());
             }
             *self.active_tex = self.batch.tex();
         }
 
+        // SAFETY: VAO/VBO/EBO and program are bound by `with_api`, and `num_indices` does not
+        // exceed the element buffer populated for `BATCH_MAX` vertices.
         unsafe {
             let num_indices = (self.batch.len() / 4 * 6) as i32;
 
@@ -489,6 +500,7 @@ impl TextShaderProgram {
     }
 
     fn set_rendering_pass(&self, rendering_pass: RenderingPass) {
+        // SAFETY: `self.program` is bound via `gl::UseProgram` and `u_rendering_pass` belongs to it.
         unsafe { gl::Uniform1i(self.u_rendering_pass, rendering_pass as i32) }
     }
 }

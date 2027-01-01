@@ -35,10 +35,13 @@ extern "system" fn child_exit_callback(ctx: *mut c_void, timed_out: BOOLEAN) {
         return;
     }
 
+    // SAFETY: `ctx` was created by `Box::into_raw` in `ChildExitWatcher::new` with
+    // `WT_EXECUTEONLYONCE`, so this callback runs at most once and reclaims unique ownership.
     let event_tx: Box<_> = unsafe { Box::from_raw(ctx as *mut ChildExitSender) };
 
     let mut exit_code = 0_u32;
     let child_handle = event_tx.child_handle.load(Ordering::Relaxed) as HANDLE;
+    // SAFETY: `child_handle` is a valid process handle and `&mut exit_code` is a valid out-pointer.
     let status = unsafe { GetExitCodeProcess(child_handle, &mut exit_code) };
     let exit_status = if status == FALSE { None } else { Some(ExitStatus::from_raw(exit_code)) };
     event_tx.sender.send(ChildEvent::Exited(exit_status)).ok();
@@ -69,20 +72,26 @@ impl ChildExitWatcher {
             child_handle: AtomicPtr::from(child_handle),
         });
 
+        let sender_ptr = Box::into_raw(sender_ref);
+        // SAFETY: `wait_handle` is a valid out-pointer, `child_handle` is a valid waitable handle,
+        // and `WT_EXECUTEONLYONCE` ensures `child_exit_callback` consumes `sender_ptr` at most once.
         let success = unsafe {
             RegisterWaitForSingleObject(
                 &mut wait_handle,
                 child_handle,
                 Some(child_exit_callback),
-                Box::into_raw(sender_ref).cast(),
+                sender_ptr.cast(),
                 INFINITE,
                 WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE,
             )
         };
 
         if success == 0 {
+            // SAFETY: Registration failed, so `child_exit_callback` will never run; reclaim Box.
+            drop(unsafe { Box::from_raw(sender_ptr) });
             Err(Error::last_os_error())
         } else {
+            // SAFETY: `child_handle` is a valid Win32 process handle.
             let pid = unsafe { NonZeroU32::new(GetProcessId(child_handle)) };
             Ok(ChildExitWatcher {
                 event_rx,
@@ -126,6 +135,7 @@ impl ChildExitWatcher {
 
 impl Drop for ChildExitWatcher {
     fn drop(&mut self) {
+        // SAFETY: `wait_handle` was obtained from `RegisterWaitForSingleObject` and dropped once.
         unsafe {
             UnregisterWait(self.wait_handle.load(Ordering::Relaxed) as HANDLE);
         }

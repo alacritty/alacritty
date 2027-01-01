@@ -70,6 +70,8 @@ impl ConptyApi {
     /// Try loading ConptyApi from conpty.dll library.
     fn load_conpty() -> Option<Self> {
         type LoadedFn = unsafe extern "system" fn() -> isize;
+        // SAFETY: `conpty.dll` exports the standard Windows ConPTY entrypoints with matching
+        // `extern "system"` ABIs; `GetProcAddress` null results short-circuit via `?`.
         unsafe {
             let hmodule = LoadLibraryW(w!("conpty.dll"));
             if hmodule.is_null() {
@@ -100,11 +102,12 @@ impl Drop for Conpty {
         // conout pipe has already been dropped by this point.
         //
         // See PR #3084 and https://docs.microsoft.com/en-us/windows/console/closepseudoconsole.
+        // SAFETY: `self.handle` is a valid owned `HPCON` created by `api.create` and dropped once.
         unsafe { (self.api.close)(self.handle) }
     }
 }
 
-// The ConPTY handle can be sent between threads.
+// SAFETY: `HPCON` is an opaque Win32 kernel handle safe to transfer across threads.
 unsafe impl Send for Conpty {}
 
 pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
@@ -118,7 +121,7 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
     let (conout, conout_pty_handle) = miow::pipe::anonymous(0)?;
     let (conin_pty_handle, conin) = miow::pipe::anonymous(0)?;
 
-    // Create the Pseudo Console, using the pipes.
+    // SAFETY: Pipe handles are valid and transferred to ConPTY; `&mut pty_handle` is a valid out-ptr.
     let result = unsafe {
         (api.create)(
             window_size.into(),
@@ -137,6 +140,7 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
 
     let mut size: usize = 0;
 
+    // SAFETY: `STARTUPINFOEXW` is a plain Win32 C struct for which all-zero is a valid bit pattern.
     let mut startup_info_ex: STARTUPINFOEXW = unsafe { mem::zeroed() };
 
     startup_info_ex.StartupInfo.lpTitle = std::ptr::null_mut() as PWSTR;
@@ -147,7 +151,7 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
     // PTY process does not inherit any handles from this Alacritty process.
     startup_info_ex.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
 
-    // Create the appropriately sized thread attribute list.
+    // SAFETY: Passing a null attribute list queries the required byte size into `&mut size`.
     unsafe {
         let failure =
             InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size as *mut usize) > 0;
@@ -171,6 +175,8 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
         startup_info_ex.lpAttributeList = attr_list.as_mut_ptr() as _;
     }
 
+    // SAFETY: `lpAttributeList` points to `attr_list`, allocated with the exact `size` returned
+    // by the initial `InitializeProcThreadAttributeList` query above.
     unsafe {
         success = InitializeProcThreadAttributeList(
             startup_info_ex.lpAttributeList,
@@ -184,7 +190,7 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
         }
     }
 
-    // Set thread attribute list's Pseudo Console to the specified ConPTY.
+    // SAFETY: `lpAttributeList` is initialized for 1 attribute and `pty_handle` is a valid `HPCON`.
     unsafe {
         success = UpdateProcThreadAttribute(
             startup_info_ex.lpAttributeList,
@@ -202,7 +208,7 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
     }
 
     // Prepare child process creation arguments.
-    let cmdline = win32_string(&cmdline(config));
+    let mut cmdline = win32_string(&cmdline(config));
     let cwd = config.working_directory.as_ref().map(win32_string);
     let mut creation_flags = EXTENDED_STARTUPINFO_PRESENT;
     let custom_env_block = convert_custom_env(&config.env);
@@ -214,11 +220,15 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
         None => ptr::null_mut(),
     };
 
+    // SAFETY: `PROCESS_INFORMATION` is a plain Win32 C struct for which all-zero is valid.
     let mut proc_info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
+    // SAFETY: `cmdline` is a mutable NUL-terminated UTF-16 buffer (required by `CreateProcessW`),
+    // `cwd` and `custom_env_block` stay alive for the call, and `startup_info_ex`/`proc_info` are
+    // valid aligned Win32 structs.
     unsafe {
         success = CreateProcessW(
             ptr::null(),
-            cmdline.as_ptr() as PWSTR,
+            cmdline.as_mut_ptr(),
             ptr::null_mut(),
             ptr::null_mut(),
             false as i32,
@@ -302,6 +312,7 @@ fn add_windows_env_key_value_to_block(block: &mut Vec<u16>, key: &OsStr, value: 
 
 impl OnResize for Conpty {
     fn on_resize(&mut self, window_size: WindowSize) {
+        // SAFETY: `self.handle` is a valid live `HPCON` owned by `self`.
         let result = unsafe { (self.api.resize)(self.handle, window_size.into()) };
         assert_eq!(result, S_OK);
     }

@@ -48,6 +48,7 @@ macro_rules! die {
 
 /// Really only needed on BSD, but should be fine elsewhere.
 fn set_controlling_terminal(fd: c_int) -> Result<(), IoError> {
+    // SAFETY: `fd` is a valid open PTY slave descriptor; `TIOCSCTTY` takes a single integer arg.
     let res = unsafe {
         // TIOSCTTY changes based on platform and the `ioctl` call is different
         // based on architecture (32/64). So a generic cast is used to make sure
@@ -73,35 +74,52 @@ struct Passwd<'a> {
 ///
 /// If `buf` is changed while `Passwd` is alive, bad thing will almost certainly happen.
 fn get_pw_entry(buf: &mut [i8; 1024]) -> Result<Passwd<'_>, IoError> {
-    // Create zeroed passwd struct.
+    // Create uninitialized passwd struct.
     let mut entry: MaybeUninit<libc::passwd> = MaybeUninit::uninit();
 
     let mut res: *mut libc::passwd = ptr::null_mut();
 
-    // Try and read the pw file.
+    // SAFETY: `getuid` is always safe and takes no pointers.
     let uid = unsafe { libc::getuid() };
+    // SAFETY: `entry`, `buf`, and `&mut res` are valid aligned pointers with matching `buf.len()`.
     let status = unsafe {
         libc::getpwuid_r(uid, entry.as_mut_ptr(), buf.as_mut_ptr() as *mut _, buf.len(), &mut res)
     };
-    let entry = unsafe { entry.assume_init() };
 
-    if status < 0 {
-        return Err(IoError::other("getpwuid_r failed"));
+    if status != 0 {
+        return Err(IoError::from_raw_os_error(status));
     }
 
     if res.is_null() {
-        return Err(IoError::other("pw not found"));
+        return Err(IoError::new(ErrorKind::NotFound, "pw not found"));
     }
+
+    // SAFETY: `getpwuid_r` returned 0 with a non-null `res`, so `entry` is initialized.
+    let entry = unsafe { entry.assume_init() };
 
     // Sanity check.
     assert_eq!(entry.pw_uid, uid);
 
-    // Build a borrowed Passwd struct.
-    Ok(Passwd {
-        name: unsafe { CStr::from_ptr(entry.pw_name).to_str().unwrap() },
-        dir: unsafe { CStr::from_ptr(entry.pw_dir).to_str().unwrap() },
-        shell: unsafe { CStr::from_ptr(entry.pw_shell).to_str().unwrap() },
-    })
+    // SAFETY: Caller guarantees `ptr` is either null or a valid NUL-terminated string backed by
+    // `buf` for lifetime `'a`.
+    unsafe fn cstr_field<'a>(ptr: *const libc::c_char) -> Result<&'a str, IoError> {
+        if ptr.is_null() {
+            return Err(IoError::new(ErrorKind::InvalidData, "null passwd field"));
+        }
+        // SAFETY: `ptr` was checked non-null and points into the NUL-terminated `getpwuid_r` buffer.
+        unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .map_err(|_| IoError::new(ErrorKind::InvalidData, "non-UTF-8 passwd field"))
+    }
+
+    // SAFETY: `getpwuid_r` initialized `entry`'s string pointers into `buf` (alive for `'_`).
+    unsafe {
+        Ok(Passwd {
+            name: cstr_field(entry.pw_name)?,
+            dir: cstr_field(entry.pw_dir)?,
+            shell: cstr_field(entry.pw_shell)?,
+        })
+    }
 }
 
 pub struct Pty {
@@ -255,6 +273,8 @@ pub fn from_fd(
         .as_ref()
         .and_then(|path| CString::new(path.as_os_str().as_bytes()).ok());
 
+    // SAFETY: `pre_exec` invokes only async-signal-safe POSIX syscalls (`setsid`, `chdir`,
+    // `ioctl`, `close`, `signal`) using pre-allocated state captured by the closure.
     unsafe {
         builder.pre_exec(move || {
             // Create a new process group.
@@ -297,6 +317,7 @@ pub fn from_fd(
 
     match builder.spawn() {
         Ok(child) => {
+            // SAFETY: `master_fd` is a valid open PTY controller file descriptor owned by `master`.
             unsafe {
                 // Maybe this should be done outside of this function so nonblocking
                 // isn't forced upon consumers. Although maybe it should be?
@@ -318,7 +339,7 @@ pub fn from_fd(
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // Make sure the PTY is terminated properly.
+        // SAFETY: `self.child.id()` is the valid PID of the spawned child process.
         unsafe {
             libc::kill(self.child.id() as i32, libc::SIGHUP);
         }
@@ -334,6 +355,7 @@ impl EventedReadWrite for Pty {
     type Reader = File;
     type Writer = File;
 
+    // SAFETY: Caller ensures `self` is deregistered from `poll` before `self` is dropped.
     #[inline]
     unsafe fn register(
         &mut self,
@@ -342,10 +364,12 @@ impl EventedReadWrite for Pty {
         poll_opts: PollMode,
     ) -> Result<(), IoError> {
         interest.key = PTY_READ_WRITE_TOKEN;
+        // SAFETY: Caller upholds the `EventedReadWrite::register` deregistration contract.
         unsafe {
             poll.add_with_mode(&self.file, interest, poll_opts)?;
         }
 
+        // SAFETY: Caller upholds the `EventedReadWrite::register` deregistration contract.
         unsafe {
             poll.add_with_mode(
                 &self.signals,
@@ -421,6 +445,7 @@ impl OnResize for Pty {
     fn on_resize(&mut self, window_size: WindowSize) {
         let win = window_size.to_winsize();
 
+        // SAFETY: `self.file` is a live PTY fd and `&win` points to an initialized `Winsize`.
         let res = unsafe { libc::ioctl(self.file.as_raw_fd(), libc::TIOCSWINSZ, &win as *const _) };
 
         if res < 0 {
@@ -446,7 +471,9 @@ impl ToWinsize for WindowSize {
     }
 }
 
+// SAFETY: Caller guarantees `fd` is a valid open file descriptor.
 unsafe fn set_nonblocking(fd: c_int) -> Result<(), IoError> {
+    // SAFETY: Caller guarantees `fd` is a valid open file descriptor for `F_GETFL`/`F_SETFL`.
     let res = unsafe { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) };
     if res == 0 { Ok(()) } else { Err(IoError::last_os_error()) }
 }
@@ -466,6 +493,7 @@ pub fn foreground_process_path(
     pty_master_fd: RawFd,
     shell_pid: u32,
 ) -> Result<PathBuf, Box<dyn Error>> {
+    // SAFETY: `pty_master_fd` is a valid open PTY controller file descriptor.
     let mut pid = unsafe { libc::tcgetpgrp(pty_master_fd) };
     if pid < 0 {
         pid = shell_pid as pid_t;
@@ -494,18 +522,21 @@ pub fn foreground_process_path(
     pty_master_fd: RawFd,
     shell_pid: u32,
 ) -> Result<PathBuf, Box<dyn Error>> {
+    // SAFETY: `pty_master_fd` is a valid open PTY controller file descriptor.
     let mut pid = unsafe { libc::tcgetpgrp(pty_master_fd) };
     if pid < 0 {
         pid = shell_pid as pid_t;
     }
     let name = [libc::CTL_KERN, libc::KERN_PROC_CWD, pid];
     let mut buf = [0u8; libc::PATH_MAX as usize];
+    let mut buf_len = buf.len();
+    // SAFETY: `name` has 3 valid `CTL_KERN`/`KERN_PROC_CWD` entries and `buf`/`buf_len` match.
     let result = unsafe {
         libc::sysctl(
             name.as_ptr(),
             name.len().try_into().unwrap(),
             buf.as_mut_ptr() as *mut _,
-            &mut buf.len() as *mut _,
+            &mut buf_len as *mut _,
             ptr::null_mut(),
             0,
         )
@@ -513,6 +544,7 @@ pub fn foreground_process_path(
     if result != 0 {
         Err(IoError::last_os_error().into())
     } else {
+        // SAFETY: `sysctl(KERN_PROC_CWD)` returns a NUL-terminated path in `buf`.
         let foreground_path = unsafe { CStr::from_ptr(buf.as_ptr().cast()) }.to_str()?;
         Ok(PathBuf::from(foreground_path))
     }

@@ -56,14 +56,19 @@ pub fn cwd(pid: c_int) -> Result<PathBuf, Error> {
     let info_ptr = info.as_mut_ptr() as *mut c_void;
     let size = mem::size_of::<sys::proc_vnodepathinfo>() as c_int;
 
-    let c_str = unsafe {
+    // SAFETY: `info_ptr` points to a stack `MaybeUninit<proc_vnodepathinfo>` of `size` bytes, and
+    // `assume_init_ref()` is only called after `proc_pidinfo` confirms it wrote all `size` bytes.
+    let info = unsafe {
         let pidinfo_size = sys::proc_pidinfo(pid, sys::PROC_PIDVNODEPATHINFO, 0, info_ptr, size);
         match pidinfo_size {
             c if c < 0 => return Err(io::Error::last_os_error().into()),
             s if s != size => return Err(Error::InvalidSize),
-            _ => CStr::from_ptr(info.assume_init().pvi_cdir.vip_path.as_ptr()),
+            _ => info.assume_init_ref(),
         }
     };
+
+    // SAFETY: `proc_pidinfo` populated `info`, which lives for the remainder of this function.
+    let c_str = unsafe { CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr()) };
 
     Ok(CString::from(c_str).into_string().map(PathBuf::from)?)
 }
