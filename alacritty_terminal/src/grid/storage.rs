@@ -156,6 +156,9 @@ impl<T> Storage<T> {
         let a = self.compute_index(a);
         let b = self.compute_index(b);
 
+        // SAFETY: `compute_index` guarantees `a` and `b` are in bounds of `self.inner`, and
+        // `Row<T>` has size `4 * size_of::<usize>()` and `usize` alignment (Vec + usize), so
+        // swapping 4 `MaybeUninit<usize>` words performs a bitwise swap without running `Drop`.
         unsafe {
             // Cast to a qword array to opt out of copy restrictions and avoid
             // drop hazards. Byte array is no good here since for whatever

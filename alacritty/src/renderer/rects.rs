@@ -273,6 +273,8 @@ impl RectRenderer {
         };
         let dashed_program = RectShaderProgram::new(shader_version, RectKind::DashedUnderline)?;
 
+        // SAFETY: OpenGL context is current; `vao` and `vbo` are valid stack outputs and vertex
+        // attribute offsets match `#[repr(C)] Vertex` layout.
         unsafe {
             // Allocate buffers.
             gl::GenVertexArrays(1, &mut vao);
@@ -318,6 +320,7 @@ impl RectRenderer {
     }
 
     pub fn draw(&mut self, size_info: &SizeInfo, metrics: &Metrics, rects: Vec<RenderRect>) {
+        // SAFETY: OpenGL context is current and `self.vao`/`self.vbo` are live GL objects.
         unsafe {
             // Bind VAO to enable vertex attribute slots.
             gl::BindVertexArray(self.vao);
@@ -335,6 +338,8 @@ impl RectRenderer {
             Self::add_rect(&mut self.vertices[rect.kind as usize], half_width, half_height, rect);
         }
 
+        // SAFETY: OpenGL context is current, `self.vbo` is bound, and `vertices` provides a
+        // contiguous `#[repr(C)] Vertex` slice of exact byte length `len * size_of::<Vertex>()`.
         unsafe {
             // We iterate in reverse order to draw plain rects at the end, since we want visual
             // bell or damage rects be above the lines.
@@ -399,6 +404,7 @@ impl RectRenderer {
 
 impl Drop for RectRenderer {
     fn drop(&mut self) {
+        // SAFETY: `Display::drop` makes the GL context current before dropping `RectRenderer`.
         unsafe {
             gl::DeleteBuffers(1, &self.vbo);
             gl::DeleteVertexArrays(1, &self.vao);
@@ -469,6 +475,8 @@ impl RectShaderProgram {
         let padding_y = viewport_height
             - (viewport_height / size_info.cell_height()).floor() * size_info.cell_height();
 
+        // SAFETY: Caller has bound `self.program` via `gl::UseProgram` on the active GL context,
+        // and every cached uniform location was queried from `self.program`.
         unsafe {
             if let Some(u_cell_width) = self.u_cell_width {
                 gl::Uniform1f(u_cell_width, size_info.cell_width());

@@ -38,7 +38,8 @@ impl IpcListener {
         let socket = UnixListener::bind(path)?;
         socket.set_nonblocking(true)?;
 
-        // Register socket path as environment variable for `alacritty msg`.
+        // SAFETY: `IpcListener::new` runs during startup initialization before spawning child
+        // threads that concurrently read process environment variables.
         unsafe { env::set_var(ALACRITTY_SOCKET_ENV, path.as_os_str()) };
         if options.daemon {
             println!("ALACRITTY_SOCKET={}; export ALACRITTY_SOCKET", path.display());

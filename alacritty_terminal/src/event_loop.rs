@@ -210,7 +210,8 @@ where
             let poll_opts = PollMode::Level;
             let mut interest = PollingEvent::readable(0);
 
-            // Register TTY through EventedRW interface.
+            // SAFETY: `self.pty` lives for the entire event loop thread and is deregistered before
+            // `self.pty` or `self.poll` is dropped.
             if let Err(err) = unsafe { self.pty.register(&self.poll, interest, poll_opts) } {
                 error!("Event loop registration error: {err}");
                 return (self, state);

@@ -47,6 +47,9 @@ impl Glsl3Renderer {
         let mut ebo: GLuint = 0;
         let mut vbo_instance: GLuint = 0;
 
+        // SAFETY: OpenGL 3.3 context is current; `indices` has 6 initialized `u32` elements,
+        // `vbo_instance` reserves `BATCH_MAX * size_of::<InstanceData>()` bytes, and `add_attr!`
+        // offsets match `#[repr(C)] InstanceData`.
         unsafe {
             gl::Enable(gl::BLEND);
             gl::BlendFunc(gl::SRC1_COLOR, gl::ONE_MINUS_SRC1_COLOR);
@@ -154,6 +157,7 @@ impl<'a> TextRenderer<'a> for Glsl3Renderer {
     where
         F: FnOnce(Self::RenderApi) -> T,
     {
+        // SAFETY: OpenGL context is current and `program`, `vao`, `ebo`, `vbo_instance` are live.
         unsafe {
             gl::UseProgram(self.program.id());
             self.program.set_term_uniforms(size_info);
@@ -172,6 +176,7 @@ impl<'a> TextRenderer<'a> for Glsl3Renderer {
             program: &mut self.program,
         });
 
+        // SAFETY: OpenGL context remains current; unbinding buffers, VAO, and shader program.
         unsafe {
             gl::BindBuffer(gl::ELEMENT_ARRAY_BUFFER, 0);
             gl::BindBuffer(gl::ARRAY_BUFFER, 0);
@@ -198,6 +203,7 @@ impl<'a> TextRenderer<'a> for Glsl3Renderer {
 
 impl Drop for Glsl3Renderer {
     fn drop(&mut self) {
+        // SAFETY: `Display::drop` makes the GL context current before dropping `Glsl3Renderer`.
         unsafe {
             gl::DeleteBuffers(1, &self.vbo_instance);
             gl::DeleteBuffers(1, &self.ebo);
@@ -221,6 +227,8 @@ impl TextRenderApi<Batch> for RenderApi<'_> {
     }
 
     fn render_batch(&mut self) {
+        // SAFETY: `self.batch.len() <= BATCH_MAX`, so `self.batch.size()` fits inside the
+        // instance VBO, and `instances` is a contiguous `#[repr(C)] InstanceData` slice.
         unsafe {
             gl::BufferSubData(
                 gl::ARRAY_BUFFER,
@@ -232,12 +240,15 @@ impl TextRenderApi<Batch> for RenderApi<'_> {
 
         // Bind texture if necessary.
         if *self.active_tex != self.batch.tex() {
+            // SAFETY: `self.batch.tex()` is a live atlas texture handle on the active GL context.
             unsafe {
                 gl::BindTexture(gl::TEXTURE_2D, self.batch.tex());
             }
             *self.active_tex = self.batch.tex();
         }
 
+        // SAFETY: VAO/EBO/instance VBO and program are bound by `with_api`, and `self.batch.len()`
+        // matches the uploaded instance count.
         unsafe {
             self.program.set_rendering_pass(RenderingPass::Background);
             gl::DrawElementsInstanced(
@@ -434,6 +445,7 @@ impl TextShaderProgram {
     }
 
     fn set_term_uniforms(&self, props: &SizeInfo) {
+        // SAFETY: `self.program` is active and `u_cell_dim` is a valid uniform location in it.
         unsafe {
             gl::Uniform2f(self.u_cell_dim, props.cell_width(), props.cell_height());
         }
@@ -445,6 +457,7 @@ impl TextShaderProgram {
             _ => unreachable!("provided pass is not supported in GLSL3 renderer"),
         };
 
+        // SAFETY: `self.program` is active and `u_rendering_pass` is a valid uniform location.
         unsafe {
             gl::Uniform1i(self.u_rendering_pass, value);
         }

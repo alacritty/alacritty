@@ -76,6 +76,7 @@ pub trait TextRenderer<'a> {
 
     /// Resize the text rendering.
     fn resize(&self, size: &SizeInfo) {
+        // SAFETY: OpenGL context is current and `self.program()` owns a live shader program.
         unsafe {
             let program = self.program();
             gl::UseProgram(program.id());
@@ -86,6 +87,7 @@ pub trait TextRenderer<'a> {
 
     /// Invoke renderer with the loader.
     fn with_loader<F: FnOnce(LoaderApi<'_>) -> T, T>(&mut self, func: F) -> T {
+        // SAFETY: OpenGL context is current; `gl::ActiveTexture` takes only a GL enum constant.
         unsafe {
             gl::ActiveTexture(gl::TEXTURE0);
         }
@@ -215,6 +217,7 @@ fn update_projection(u_projection: GLint, size: &SizeInfo) {
     let offset_x = -1.;
     let offset_y = 1.;
 
+    // SAFETY: Caller has bound the text shader program and `u_projection` is its uniform location.
     unsafe {
         gl::Uniform4f(u_projection, offset_x, offset_y, scale_x, scale_y);
     }

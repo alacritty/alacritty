@@ -475,6 +475,7 @@ impl Window {
         let view = match self.raw_window_handle() {
             RawWindowHandle::AppKit(handle) => {
                 assert!(MainThreadMarker::new().is_some());
+                // SAFETY: `handle.ns_view` is a valid `NSView` owned by `self` on the main thread.
                 unsafe { handle.ns_view.cast::<NSView>().as_ref() }
             },
             _ => return,
@@ -528,6 +529,7 @@ fn use_srgb_color_space(window: &WinitWindow) {
     let view = match window.window_handle().unwrap().as_raw() {
         RawWindowHandle::AppKit(handle) => {
             assert!(MainThreadMarker::new().is_some());
+            // SAFETY: `handle.ns_view` is a valid `NSView` owned by `window` on the main thread.
             unsafe { handle.ns_view.cast::<NSView>().as_ref() }
         },
         _ => return,

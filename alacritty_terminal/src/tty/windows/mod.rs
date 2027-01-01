@@ -61,6 +61,7 @@ impl EventedReadWrite for Pty {
     type Reader = ReadPipe;
     type Writer = WritePipe;
 
+    // SAFETY: Caller ensures `self` is deregistered from `poll` before `self` is dropped.
     #[inline]
     unsafe fn register(
         &mut self,

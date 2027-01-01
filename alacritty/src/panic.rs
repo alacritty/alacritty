@@ -13,6 +13,7 @@ pub fn attach_handler() {
     panic::set_hook(Box::new(|panic_info| {
         let _ = writeln!(io::stderr(), "{}", panic_info);
         let msg = format!("{}\n\nPress Ctrl-C to Copy", panic_info);
+        // SAFETY: `win32_string` produces NUL-terminated UTF-16 buffers alive for `MessageBoxW`.
         unsafe {
             MessageBoxW(
                 ptr::null_mut(),

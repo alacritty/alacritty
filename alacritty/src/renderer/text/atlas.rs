@@ -72,6 +72,8 @@ pub enum AtlasInsertError {
 impl Atlas {
     pub fn new(size: i32, is_gles_context: bool) -> Self {
         let mut id: GLuint = 0;
+        // SAFETY: OpenGL context is current; `&mut id` is valid and `ptr::null()` reserves an
+        // uninitialized `size x size` RGBA texture without reading host memory.
         unsafe {
             gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
             gl::GenTextures(1, &mut id);
@@ -151,6 +153,9 @@ impl Atlas {
         let width = glyph.width;
         let multicolor;
 
+        // SAFETY: OpenGL context is current, `self.id` is a valid texture, `insert` checked that
+        // `(offset_x..offset_x + width, offset_y..offset_y + height)` fits within `self`, and
+        // `buffer` contains `width * height` pixels in the matching `format`.
         unsafe {
             gl::BindTexture(gl::TEXTURE_2D, self.id);
 
@@ -297,6 +302,7 @@ impl Atlas {
 
 impl Drop for Atlas {
     fn drop(&mut self) {
+        // SAFETY: `Display::drop` makes the GL context current before dropping renderers/atlases.
         unsafe {
             gl::DeleteTextures(1, &self.id);
         }

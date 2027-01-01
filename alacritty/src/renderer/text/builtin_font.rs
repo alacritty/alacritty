@@ -961,8 +961,8 @@ impl Canvas {
 
     /// Consumes `Canvas` and returns its underlying storage as raw byte vector.
     fn into_raw(self) -> Vec<u8> {
-        // SAFETY This is safe since we use `repr(packed)` on `Pixel` struct for underlying storage
-        // of the `Canvas` buffer which consists of three u8 values.
+        // SAFETY: `Pixel` is `#[repr(packed)]` with alignment 1 and size 3 (`[u8; 3]`), so
+        // reinterpreting `Vec<Pixel>`'s allocation as `Vec<u8>` preserves allocator layout.
         unsafe {
             let capacity = self.buffer.capacity() * mem::size_of::<Pixel>();
             let len = self.buffer.len() * mem::size_of::<Pixel>();

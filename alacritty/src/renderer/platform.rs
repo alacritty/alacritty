@@ -43,6 +43,8 @@ pub fn create_gl_display(
     #[cfg(all(not(feature = "x11"), not(any(target_os = "macos", windows))))]
     let preference = DisplayApiPreference::Egl;
 
+    // SAFETY: `raw_display_handle` (and optional window handle on Windows) belongs to the live
+    // winit event loop / window that outlives the returned GL display.
     let display = unsafe { Display::new(raw_display_handle, preference)? };
     log::info!("Using {}", { display.version_string() });
     Ok(display)
@@ -74,6 +76,7 @@ pub fn pick_gl_config(
     ];
 
     for config in configs {
+        // SAFETY: `gl_display` and any attached `raw_window_handle` are valid for this query.
         let gl_config = unsafe {
             gl_display.find_configs(config.build()).ok().and_then(|mut configs| configs.next())
         };
@@ -136,6 +139,7 @@ pub fn create_gl_context(
                 .with_robustness(*robustness)
                 .build(raw_window_handle);
 
+            // SAFETY: `gl_config` belongs to `gl_display` and `raw_window_handle` is valid.
             match unsafe { gl_display.create_context(gl_config, &attributes) } {
                 Ok(profile) => return Ok(profile),
                 Err(err) => error = Some(err),
@@ -163,6 +167,7 @@ pub fn create_gl_surface(
             NonZeroU32::new(size.height).unwrap(),
         );
 
-    // Create the GL surface to draw into.
+    // SAFETY: `raw_window_handle` belongs to a live window outliving the returned surface, and
+    // `gl_config` was created from `gl_display`.
     unsafe { gl_display.create_window_surface(&gl_config, &surface_attributes) }
 }

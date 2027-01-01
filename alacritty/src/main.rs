@@ -73,6 +73,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // When linked with the windows subsystem windows won't automatically attach
     // to the console of the parent process, so we do it explicitly. This fails
     // silently if the parent has no console.
+    // SAFETY: `AttachConsole(ATTACH_PARENT_PROCESS)` is a standard Win32 FFI call with no
+    // pointer arguments and is safe to invoke on startup; errors are intentionally ignored.
     #[cfg(windows)]
     unsafe {
         AttachConsole(ATTACH_PARENT_PROCESS);
@@ -171,6 +173,7 @@ fn alacritty(mut options: Options) -> Result<(), Box<dyn Error>> {
 
     // Set env vars from config.
     for (key, value) in config.env.iter() {
+        // SAFETY: Called on the main thread during startup before spawning worker/PTY threads.
         unsafe { env::set_var(key, value) };
     }
 
@@ -230,6 +233,7 @@ fn alacritty(mut options: Options) -> Result<(), Box<dyn Error>> {
     }
 
     // Without explicitly detaching the console cmd won't redraw it's prompt.
+    // SAFETY: `FreeConsole` takes no pointer arguments and is called during process teardown.
     #[cfg(windows)]
     unsafe {
         FreeConsole();

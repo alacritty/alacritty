@@ -60,6 +60,8 @@ where
         .ok()
         .and_then(|path| CString::new(path.into_os_string().into_vec()).ok());
 
+    // SAFETY: The `pre_exec` closure invokes only async-signal-safe syscalls (`fork`, `_exit`,
+    // `chdir`, `setsid`) on pre-allocated data owned by the closure.
     unsafe {
         command
             .pre_exec(move || {

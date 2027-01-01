@@ -12,8 +12,10 @@ const FALLBACK_LOCALE: &str = "UTF-8";
 
 pub fn set_locale_environment() {
     let env_locale_c = CString::new("").unwrap();
+    // SAFETY: `env_locale_c` is a valid NUL-terminated string; called during single-threaded init.
     let env_locale_ptr = unsafe { setlocale(LC_ALL, env_locale_c.as_ptr()) };
     if !env_locale_ptr.is_null() {
+        // SAFETY: `setlocale` returned a non-null NUL-terminated static/process locale string.
         let env_locale = unsafe { CStr::from_ptr(env_locale_ptr).to_string_lossy() };
 
         // Assume `C` locale means unchanged, since it is the default anyways.
@@ -27,6 +29,7 @@ pub fn set_locale_environment() {
 
     // Set locale to system locale.
     let system_locale_c = CString::new(system_locale.clone()).expect("nul byte in system locale");
+    // SAFETY: `system_locale_c` is a valid NUL-terminated string; called during startup init.
     let lc_all = unsafe { setlocale(LC_ALL, system_locale_c.as_ptr()) };
 
     // Check if system locale was valid or not.
@@ -35,13 +38,16 @@ pub fn set_locale_environment() {
         debug!("Using fallback locale: {}", FALLBACK_LOCALE);
 
         let fallback_locale_c = CString::new(FALLBACK_LOCALE).unwrap();
+        // SAFETY: `fallback_locale_c` is a valid NUL-terminated string; called during startup init.
         unsafe { setlocale(LC_CTYPE, fallback_locale_c.as_ptr()) };
 
+        // SAFETY: Invoked during single-threaded startup before spawning worker threads.
         unsafe { env::set_var("LC_CTYPE", FALLBACK_LOCALE) };
     } else {
         // Use system locale.
         debug!("Using system locale: {}", system_locale);
 
+        // SAFETY: Invoked during single-threaded startup before spawning worker threads.
         unsafe { env::set_var("LC_ALL", system_locale) };
     }
 }

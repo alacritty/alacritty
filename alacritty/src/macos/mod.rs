@@ -6,6 +6,7 @@ use objc2_foundation::{NSDictionary, NSString, NSUserDefaults, ns_string};
 pub mod locale;
 
 pub fn disable_autofill() {
+    // SAFETY: Passing valid Objective-C `NSString` key/value pairs to `registerDefaults:`.
     unsafe {
         NSUserDefaults::standardUserDefaults().registerDefaults(
             &NSDictionary::<NSString, AnyObject>::from_slices(

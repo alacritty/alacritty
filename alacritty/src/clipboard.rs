@@ -18,10 +18,15 @@ pub struct Clipboard {
 }
 
 impl Clipboard {
+    /// # Safety
+    ///
+    /// SAFETY: If `display` is `RawDisplayHandle::Wayland`, its display pointer must remain valid
+    /// for the lifetime of the returned `Clipboard`.
     pub unsafe fn new(display: RawDisplayHandle) -> Self {
         match display {
             #[cfg(all(feature = "wayland", not(any(target_os = "macos", windows))))]
             RawDisplayHandle::Wayland(display) => {
+                // SAFETY: Caller guarantees the Wayland display pointer is valid for `Self`.
                 let (selection, clipboard) = unsafe {
                     wayland_clipboard::create_clipboards_from_external(display.display.as_ptr())
                 };
