@@ -196,7 +196,6 @@ impl Processor {
 
     /// Get config and overrides for a new window.
     fn window_config(&self, options: &WindowOptions) -> (Rc<UiConfig>, ParsedOptions) {
-        // Override config with CLI/IPC options
         let mut config_overrides = options.config_overrides();
         #[cfg(unix)]
         config_overrides.extend_from_slice(&self.global_ipc_options);
